@@ -1,3 +1,7 @@
+#!/usr/bin/env python3
+"""Analyze TCR whole-plasmid sequencing; see README_TCR_analysis.md.
+Dependencies: pip install biopython (Python standard library handles XLSX and CSV).
+"""
 from __future__ import annotations
 import argparse
 import csv
@@ -29,12 +33,7 @@ DIAGNOSTIC_KMER_SIZE = 15
 DIAGNOSTIC_TOP_CANDIDATES = 8
 # Explicitly failed sequencing is treated as no plasmid, per user assumption.
 FAIL_MEANS_NO_PLASMID = True
-# Each sequencing submission/plate contains ONE chain. Add new IDs here.
-# IDs are extracted from the DATE_PLATEID dataset folder name.
-PLATE_CHAIN_MAP = {
-    '1198368': 'TCRa',
-    '1198373': 'TCRb',
-}
+# Each sequencing plate now uses layouts/PLATEID_layout.csv, regardless of chain.
 # Local alignment penalties: prefer a nearly complete matching eBlock.
 ALIGN_MATCH, ALIGN_MISMATCH, ALIGN_GAP_OPEN, ALIGN_GAP_EXTEND = 2, -3, -6, -1
 # =========================================================================
@@ -92,11 +91,10 @@ def xlsx_rows(path):
             yield rows
 
 
-def build_layouts(layout_dir):
+def load_eblocks(layout_dir):
     idt_file = layout_dir/'IDT-eBlocks_v4.xlsx'
-    plate_file = layout_dir/'Miniprep sequencing.xlsx'
-    if not idt_file.exists() or not plate_file.exists():
-        raise FileNotFoundError('Place both IDT-eBlocks_v4.xlsx and Miniprep sequencing.xlsx in layouts/')
+    if not idt_file.exists():
+        raise FileNotFoundError(f'Missing required eBlock reference workbook: {idt_file}')
     eblocks = {}
     for sheet in xlsx_rows(idt_file):
         for r in sheet[1:]:
@@ -105,30 +103,74 @@ def build_layouts(layout_dir):
                 seq = re.sub(r'\s+','',seq).upper()
                 if not re.fullmatch('[ACGT]+',seq): raise ValueError('Invalid eBlock DNA: '+name)
                 eblocks[well.strip().upper()] = (name.strip(),seq)
-    layouts = []
-    # Only the first two worksheets are sequencing sample lists.
-    # Worksheets 3 and 4 describe physical miniprep well positions and
-    # must NOT be interpreted as additional sequencing plates.
-    for sheet_idx, sheet in enumerate(xlsx_rows(plate_file)):
-        if sheet_idx >= 2:
-            break
-        plate = 'TCRa' if sheet_idx == 0 else 'TCRb'
-        for r in sheet[1:]:
-            if len(r)<2:continue
-            number = str(r[0]).strip(); name=str(r[1]).strip().upper()
-            m = re.fullmatch(r'([A-H](?:1[0-2]|[1-9]))C(\d+)',name)
-            if not m:continue
-            well,colony=m.group(1),m.group(2)
-            original = RELOCATIONS.get(well,well)
-            if original not in eblocks:raise ValueError(f'{plate} {name}: unmapped original {original}')
-            insert_name,insert_seq = eblocks[original]
-            chain = 'TCRa' if original[0] in 'ABCD' else 'TCRb'
-            if chain != plate:raise ValueError(f'Unexpected chain for {plate} {name}')
-            layouts.append(dict(plate=plate,sample_number=int(float(number)),sample_name=name,
-                colony=int(colony),assembly_well=well,idt_well=original,
-                insert_name=insert_name,expected_seq=insert_seq))
     if len(eblocks)!=60:print(f'WARNING: expected 60 IDT sequences, found {len(eblocks)}',file=sys.stderr)
-    return eblocks, layouts
+    return eblocks
+
+
+def read_mixed_plate_layout(path, eblocks):
+    """Read any sequencing plate as well,sample_name CSV (physical A1-H12).
+
+    Source identifiers are assembly/eBlock plate well + first colony + optional
+    restreak colony, e.g. B1C1C3. Relocated assembly wells (D2, H4, etc.)
+    are mapped back to their source IDT well before sequence comparison.
+    """
+    with path.open(newline='', encoding='utf-8-sig') as handle:
+        reader=csv.DictReader(handle)
+        if list(reader.fieldnames or [])!=['well','sample_name']:
+            raise ValueError(f'{path}: expected exactly two columns: well,sample_name')
+        found=[]; seen=set(); names=set()
+        for line in reader:
+            physical=(line.get('well') or '').strip().upper()
+            name=(line.get('sample_name') or '').strip().upper()
+            if not re.fullmatch(r'[A-H](?:[1-9]|1[0-2])',physical):
+                raise ValueError(f'{path}: invalid sequencing well {physical!r}')
+            if physical in seen:raise ValueError(f'{path}: duplicate sequencing well {physical}')
+            seen.add(physical)
+            if not name or name=='BLANK':continue
+            if name in names and name!='UNKNOWN':raise ValueError(f'{path}: duplicate sample identifier {name}')
+            names.add(name)
+            num='ABCDEFGH'.index(physical[0])*12+int(physical[1:])
+            m=re.fullmatch(r'([A-H](?:[1-9]|1[0-2]))C(\d+)(?:C(\d+))?',name)
+            if name=='UNKNOWN':
+                found.append(dict(plate='mixed',chain='unknown',sample_number=num,
+                    sequencing_well=physical,sample_name=name,colony='',restreak_colony='',
+                    assembly_well='',idt_well='',insert_name='',expected_seq='',untraced=True))
+                continue
+            if not m:raise ValueError(f'{path}: invalid sample {name!r} in {physical}')
+            source_well, colony, restreak=m.groups()
+            original=RELOCATIONS.get(source_well,source_well)
+            if original not in eblocks:
+                raise ValueError(f'{path}: sample {name} refers to absent IDT well {original}')
+            insert_name,ref=eblocks[original]
+            chain='TCRa' if original[0] in 'ABCD' else 'TCRb'
+            found.append(dict(plate='mixed',chain=chain,sample_number=num,
+                sequencing_well=physical,sample_name=name,colony=int(colony),
+                restreak_colony=int(restreak) if restreak else '',
+                assembly_well=source_well,
+                idt_well=original,insert_name=insert_name,expected_seq=ref,untraced=False))
+    if not found:raise ValueError(f'{path}: no samples found')
+    return sorted(found,key=lambda r:r['sample_number'])
+
+
+def read_miniprep_plate(path):
+    """Optional second physical plate map: well,sample_name (one row per well)."""
+    if not path.is_file():return None
+    with path.open(newline='',encoding='utf-8-sig') as handle:
+        reader=csv.DictReader(handle)
+        if not {'well','sample_name'}.issubset(set(reader.fieldnames or [])):
+            raise ValueError(f'{path}: expected headers well,sample_name')
+        by_colony={};seen_wells=set()
+        for row in reader:
+            well=(row.get('well') or '').strip().upper()
+            name=(row.get('sample_name') or '').strip().upper()
+            if not re.fullmatch(r'[A-H](?:[1-9]|1[0-2])',well):
+                raise ValueError(f'{path}: invalid miniprep position {well!r}')
+            if well in seen_wells:raise ValueError(f'{path}: duplicated miniprep position {well}')
+            seen_wells.add(well)
+            if not name or name=='BLANK':continue
+            if name in by_colony:raise ValueError(f'{path}: duplicate miniprep sample {name}')
+            by_colony[name]=well
+    return by_colony
 
 
 def get_seq(path):
@@ -291,10 +333,10 @@ def find_sample_file(folder,sample_number,sample_name,extension):
     files=list(folder.rglob('*'+extension))
     # Sequencing provider often prefixes zero-padded sample number, then identifier.
     starts=[p for p in files if re.match(rf'^0*{sample_number}(?!\d)',p.stem,re.I)]
-    named=[p for p in starts if sample_name.lower() in p.stem.lower()]
+    named=[p for p in starts if re.search(rf'(?<![A-Za-z0-9]){re.escape(sample_name)}(?![A-Za-z0-9])',p.stem,re.I)]
     # Never assign another colony's file just because its plate-local number matches.
     # Number-only filenames are acceptable only if truly unlabelled.
-    other_named=[p for p in starts if re.search(r'[A-H](?:1[0-2]|[1-9])C\d+',p.stem,re.I)]
+    other_named=[p for p in starts if re.search(r'[A-H](?:1[0-2]|[1-9])C\d+(?:C\d+)?|unknown',p.stem,re.I)]
     candidates=named or ([] if other_named else starts)
     if len(candidates)==1:return candidates[0]
     if len(candidates)>1:raise ValueError(f'Ambiguous {extension} for {sample_number} {sample_name}: {candidates}')
@@ -313,19 +355,6 @@ def plate_id_from_folder(data_dir):
     return match.group(1)
 
 
-def select_chain(data_dir, chain_map):
-    plate_id = plate_id_from_folder(data_dir)
-    if plate_id not in chain_map:
-        raise ValueError(
-            f'Unknown sequencing plate ID {plate_id!r} ({data_dir.name}). '
-            'Add it to PLATE_CHAIN_MAP at the top of the script or pass '
-            f'--plate-chain {plate_id}=TCRa (or =TCRb). '
-            'No chain was inferred because that could produce incorrect classifications.'
-        )
-    chain = chain_map[plate_id]
-    if chain not in ('TCRa', 'TCRb'):
-        raise ValueError(f'Invalid chain {chain!r} for plate ID {plate_id}')
-    return plate_id, chain
 
 
 def load_sequencing_summary(data_dir, plate_id):
@@ -352,167 +381,6 @@ def load_sequencing_summary(data_dir, plate_id):
     return result
 
 
-def process_folder(data_dir,eblocks,layouts,chain_map):
-    plate_id, chain = select_chain(data_dir, chain_map)
-    layouts = [sample for sample in layouts if sample['plate'] == chain]
-    eblocks = {well: info for well, info in eblocks.items()
-               if ('TCRa' if well[0] in 'ABCD' else 'TCRb') == chain}
-    print(f'  Plate {plate_id} -> {chain}: {len(layouts)} colony samples, '
-          f'{len(eblocks)} expected inserts', flush=True)
-    per_folder=locate_folder(data_dir,'PER_BASE_DATA')
-    fasta_folder=locate_folder(data_dir,'FASTA_FILES')
-    output_dir=data_dir/'results';output_dir.mkdir(exist_ok=True)
-    sequencing_summary=load_sequencing_summary(data_dir,plate_id)
-    aligner=make_aligner()
-    colony_results=[]
-    for ix,sample in enumerate(layouts,1):
-        row={k:v for k,v in sample.items() if k!='expected_seq'}
-        row['data_folder']=data_dir.name
-        manifest_entry = sequencing_summary.get(sample['sample_number']) if sequencing_summary is not None else None
-        if sequencing_summary is not None:
-            if manifest_entry is None:
-                row['sequencing_status']='not in summary'
-                row['status']='missing sequencing summary entry'
-                row['reason']='Sample is in layout but absent from provider summary; review mapping/submission'
-                colony_results.append(row)
-                continue
-            if manifest_entry['name'] != sample['sample_name']:
-                row['sequencing_status']=manifest_entry['status']
-                row['sequencing_size']=manifest_entry['size']
-                row['status']='sequencing summary mismatch'
-                row['reason']=f"Summary sample name {manifest_entry['name']} differs from layout {sample['sample_name']}"
-                colony_results.append(row)
-                continue
-            row['sequencing_status']=manifest_entry['status']
-            row['sequencing_size']=manifest_entry['size']
-            if manifest_entry['status'].casefold() == 'fail':
-                row['status']='sequencing failed'
-                row['reason']='Provider reported Fail; resequence this colony if retained'
-                colony_results.append(row)
-                continue
-            if manifest_entry['status'].casefold() != 'success':
-                row['status']='unknown sequencing status'
-                row['reason']=f"Unrecognized provider status: {manifest_entry['status']}"
-                colony_results.append(row)
-                continue
-        else:
-            row['sequencing_status']='summary unavailable'
-        fasta=find_sample_file(fasta_folder,sample['sample_number'],sample['sample_name'],'.fasta')
-        if fasta is None:fasta=find_sample_file(fasta_folder,sample['sample_number'],sample['sample_name'],'.fa')
-        basefile=find_sample_file(per_folder,sample['sample_number'],sample['sample_name'],'.csv')
-        row['fasta_file']=str(fasta.relative_to(data_dir)) if fasta else ''
-        row['per_base_file']=str(basefile.relative_to(data_dir)) if basefile else ''
-        row['expected_length_bp']=len(sample['expected_seq'])
-        if not fasta or not basefile:
-            row['status']='missing data';row['reason']='Missing '+('FASTA ' if not fasta else '')+('per-base CSV' if not basefile else '')
-            colony_results.append(row);continue
-        try:
-            fasta_seq=get_seq(fasta)
-            consensus,positions,percentages=get_bases(basefile)
-            # Locate purity interval using per-base consensus data, never by assuming plasmid offset.
-            approved=classify_reference_match(sample['idt_well'],sample['expected_seq'],fasta_seq,aligner)
-            accepted=approved['sequence'] if approved else None
-            comparison_reference=accepted or sample['expected_seq']
-            row['allowed_junction_variant']=bool(approved and approved['allowed_junction_variant'])
-            row['synonymous_mismatches']=approved['synonymous_mismatches'] if approved else 0
-            row['synonymous_changes']=approved['synonymous_changes'] if approved else ''
-            base_alignment=evaluate(aligner,comparison_reference,consensus)
-            fasta_alignment=evaluate(aligner,comparison_reference,fasta_seq)
-            indices=base_alignment['query_indices']
-            chosen=[percentages[j] for j in indices if j<len(percentages)]
-            if not chosen:raise ValueError('Could not locate candidate insert in per-base data')
-            row.update({k:v for k,v in fasta_alignment.items() if k not in ('query_indices','region_start_1based','region_end_1based')})
-            row.update(median_consensus_pct=round(statistics.median(chosen),4),
-                mean_consensus_pct=round(statistics.mean(chosen),4),
-                minimum_consensus_pct=min(chosen),bases_below_98pct=sum(x<98 for x in chosen),
-                bases_below_90pct=sum(x<90 for x in chosen),
-                region_start_1based=min(positions[j] for j in indices),
-                region_end_1based=max(positions[j] for j in indices))
-            complete=fasta_alignment['coverage_pct'] >= MIN_EXPECTED_COVERAGE - 1e-7
-            matched=bool(approved) and complete and fasta_alignment['identity_pct'] >= REQUIRED_IDENTITY_PERCENT - 1e-7
-            # Purity threshold cannot be applied to a short/truncated alignment.
-            located=base_alignment['coverage_pct'] >= MIN_EXPECTED_COVERAGE - 1e-7
-            pure=row['median_consensus_pct']>PURE_MEDIAN_THRESHOLD
-            usable=row['median_consensus_pct']>USABLE_MEDIAN_THRESHOLD
-            if matched and located and pure:
-                row['status']='verified good and pure';row['reason']='Full-length accepted insert; synonymous substitutions: '+str(row['synonymous_changes'])
-            elif matched and located and usable:
-                row['status']='good but need to purify';row['reason']='Full-length accepted insert; synonymous substitutions: '+str(row['synonymous_changes'])
-            else:
-                row['status']='inadequate'
-                row['reason']='; '.join(x for x in [
-                    'Incomplete FASTA alignment' if not complete else '',
-                    'FASTA insert does not exactly match expected' if not matched else '',
-                    'Incomplete per-base insert alignment' if not located else '',
-                    'Median consensus at/below usable cutoff' if not usable else ''] if x)
-            if not matched:
-                # Report definite alternative insert matches without thousands of costly alignments.
-                # A 100% full-length exact match to another eBlock strongly suggests a mix-up.
-                other_matches=[]
-                for well,(name,seq) in eblocks.items():
-                    if well==sample['idt_well']:continue
-                    if matching_reference(well,seq,fasta_seq):
-                        other_matches.append(name)
-                if other_matches:
-                    row['best_other_insert']='; '.join(other_matches)
-                    row['best_other_identity_pct']=100.0
-                    row['best_other_coverage_pct']=100.0
-
-        except Exception as exc:
-            row['status']='analysis error';row['reason']=f'{type(exc).__name__}: {exc}'
-        colony_results.append(row)
-        if ix%25==0:print(f'  analyzed {ix}/{len(layouts)} colonies',flush=True)
-    by_well=defaultdict(list)
-    for r in colony_results:by_well[r['idt_well']].append(r)
-    insert_results=[]
-    priority={'verified good and pure':2,'good but need to purify':1}
-    for well,(name,seq) in eblocks.items():
-        samples=by_well.get(well,[])
-        good=[r for r in samples if r['status'] in priority]
-        good.sort(key=lambda r:(priority[r['status']],r.get('median_consensus_pct') or 0,r.get('sample_number') or 0),reverse=True)
-        preferred=good[0] if good else None
-        if preferred:status=preferred['status']
-        elif not samples:status='need to retransform - no sequences'
-        elif any(r['status'] in ('missing data','analysis error','missing sequencing summary entry',
-                                 'sequencing summary mismatch','unknown sequencing status') for r in samples):
-            status='incomplete sequencing data - review manually'
-        elif any(r['status']=='sequencing failed' for r in samples):
-            status='need to resequence - failed colonies'
-        elif all(r['status']=='missing data' for r in samples):
-            status='incomplete sequencing data - review manually'
-        else:status='need to retransform - sequences all inadequate'
-        row=dict(data_folder=data_dir.name,chain='TCRa' if well[0] in 'ABCD' else 'TCRb',
-            idt_well=well,assembly_well=next((k for k,v in RELOCATIONS.items() if v==well),well),
-            insert_name=name,status=status,preferred_sample=preferred['sample_name'] if preferred else '',
-            preferred_colony=preferred['colony'] if preferred else '',
-            preferred_median_consensus_pct=preferred.get('median_consensus_pct','') if preferred else '',
-            preferred_identity_pct=preferred.get('identity_pct','') if preferred else '',
-            colonies_on_layout=len(samples),
-            colonies_with_files=sum(bool(r.get('fasta_file')) and bool(r.get('per_base_file')) for r in samples),
-            verified_colonies='; '.join(r['sample_name'] for r in samples if r['status']=='verified good and pure'),
-            purify_colonies='; '.join(r['sample_name'] for r in samples if r['status']=='good but need to purify'),
-            other_or_failed_colonies='; '.join(r['sample_name'] for r in samples if r['status'] not in priority),
-            sequencing_failed_colonies='; '.join(r['sample_name'] for r in samples if r['status']=='sequencing failed'),
-            notes='; '.join(r['sample_name']+': '+r.get('reason','') for r in samples if r['status'] in ('missing data','analysis error','sequencing failed','missing sequencing summary entry','sequencing summary mismatch','unknown sequencing status')))
-        insert_results.append(row)
-    output_csv(output_dir/'colony_results.csv',COLONY_FIELDS,colony_results)
-    output_csv(output_dir/'insert_summary.csv',INSERT_FIELDS,insert_results)
-    output_csv(output_dir/'verified_good_and_pure.csv',INSERT_FIELDS,
-               [r for r in insert_results if r['status']=='verified good and pure'])
-    output_csv(output_dir/'action_required.csv',INSERT_FIELDS,
-               [r for r in insert_results if r['status']!='verified good and pure'])
-    counts=defaultdict(int)
-    for row in insert_results:counts[row['status']]+=1
-    with (output_dir/'summary.txt').open('w',encoding='utf-8') as f:
-        f.write(f'Dataset: {data_dir.name}\nPlate ID: {plate_id}\nChain: {chain}\nColonies on layout: {len(layouts)}\n'
-                f'Intended inserts: {len(eblocks)}\n'
-                f'Sequencing summary: {plate_id}_summary.csv ({"loaded" if sequencing_summary is not None else "not found"})\n'
-                f'Provider sequencing failures: {sum(r["status"] == "sequencing failed" for r in colony_results)}\n'
-                f'Pure > {PURE_MEDIAN_THRESHOLD}%, usable > {USABLE_MEDIAN_THRESHOLD}%, '
-                f'identity >= {REQUIRED_IDENTITY_PERCENT}%, coverage >= {MIN_EXPECTED_COVERAGE}%\n\n')
-        for status,n in sorted(counts.items()):f.write(f'{status}: {n}\n')
-    print(f'  Finished {data_dir.name}: '+', '.join(f'{k}: {n}' for k,n in counts.items()))
-    return output_dir
 
 
 def main():
@@ -521,24 +389,55 @@ def main():
     parser.add_argument('--root',type=Path,default=Path(__file__).resolve().parent,
                         help='Working directory containing layouts/ and DATE_PLATEID/ folders')
     parser.add_argument('--data-folder',action='append',help='Optional folder name, can repeat')
-    parser.add_argument('--plate-chain', action='append', default=[], metavar='PLATEID=CHAIN',
-                        help='Map an additional/overridden sequencing plate ID to TCRa or TCRb; repeatable')
+    parser.add_argument('--layout',type=Path,
+                        help='Optional layout CSV override for one dataset; default: layouts/PLATEID_layout.csv')
     a=parser.parse_args();root=a.root.resolve()
-    chain_map = dict(PLATE_CHAIN_MAP)
-    for item in a.plate_chain:
-        if '=' not in item:
-            parser.error('--plate-chain must be PLATEID=TCRa or PLATEID=TCRb')
-        plate_id, chain = (part.strip() for part in item.split('=', 1))
-        if not plate_id or chain not in ('TCRa', 'TCRb'):
-            parser.error(f'Invalid --plate-chain {item!r}; expected PLATEID=TCRa or PLATEID=TCRb')
-        chain_map[plate_id] = chain
-    eblocks,layouts=build_layouts(root/'layouts')
+    eblocks=load_eblocks(root/'layouts')
     folders=[root/f for f in a.data_folder] if a.data_folder else sorted(
         p for p in root.iterdir() if p.is_dir() and re.fullmatch(r'\d{8}_[A-Za-z0-9_-]+',p.name))
     if not folders:parser.error('No DATE_PLATEID data folders found under '+str(root))
+    if a.layout and len(folders)!=1:parser.error('--layout requires exactly one --data-folder')
     for folder in folders:
         print('Processing '+str(folder),flush=True)
-        write_actionable_reports(folder, eblocks, layouts, chain_map, diagnostics=a.diagnostics)
+        plate_id=plate_id_from_folder(folder)
+        layout_path=a.layout or (root/'layouts'/f'{plate_id}_layout.csv')
+        if not layout_path.is_file():
+            raise FileNotFoundError(f'Missing sequencing layout {layout_path}. '
+                                    'Every plate needs layouts/PLATEID_layout.csv')
+        mixed=read_mixed_plate_layout(layout_path,eblocks)
+        miniprep_map=read_miniprep_plate(root/'layouts'/f'{plate_id}_miniprep.csv')
+        unknown=[s for s in mixed if s.get('untraced')]
+        summary=load_sequencing_summary(folder,plate_id)
+        fasta=locate_folder(folder,'FASTA_FILES')
+        per=locate_folder(folder,'PER_BASE_DATA')
+        aligner=make_aligner();identified=[]
+        for sample in unknown:
+            rec=summary.get(sample['sample_number']) if summary else None
+            if rec and rec['status'].lower()=='fail':
+                finding=dict(sample_number=sample['sample_number'],
+                             sequencing_well=sample['sequencing_well'],
+                             sample_name='UNKNOWN',identification='sequencing failed',
+                             identified_idt_well='',identified_insert='',chain='',
+                             median_consensus_pct='',plasmid_integrity='',exact_matches='',
+                             closest_matches='',notes='Provider Fail treated as plasmid absent')
+                attached=None
+            else:
+                finding,attached=identify_unknown(folder,sample,eblocks,fasta,per,aligner)
+            identified.append(finding)
+            if attached:mixed.append(attached)
+            print(f'  Unknown {sample["sequencing_well"]}: {finding["identification"]} '
+                  f'{finding["identified_idt_well"]}',flush=True)
+        output=folder/'results';output.mkdir(exist_ok=True)
+        if identified:
+            output_csv(output/'UNKNOWN_IDENTIFICATION.csv',list(identified[0]),identified)
+        known=[s for s in mixed if s['chain'] in ('TCRa','TCRb')]
+        chains_present={s['chain'] for s in known}
+        for chain in ('TCRa','TCRb'):
+            if chain not in chains_present:continue
+            write_actionable_reports(folder,eblocks,known,
+                                     diagnostics=a.diagnostics,chain=chain,
+                                     plate_samples=[s for s in mixed if not (s.get('untraced') and s['chain']!='unknown')],
+                                     miniprep_mapping=miniprep_map,unknown_findings=identified)
 
 
 
@@ -584,6 +483,65 @@ def _consensus_for_reference(aligner, ref, consensus, percentages):
     vals=[percentages[i] for i in a['query_indices'] if i<len(percentages)]
     return (round(statistics.median(vals),4) if vals else None,a['coverage_pct'])
 
+
+def identify_unknown(data_dir, sample, eblocks, fasta_dir, per_dir, aligner):
+    """Only uniquely identified full-length accepted inserts may be assigned.
+
+    Similar but non-identical hits remain suggestions, never approved clones.
+    """
+    n=sample['sample_number'];name=sample['sample_name']
+    f=find_sample_file(fasta_dir,n,name,'.fasta') or find_sample_file(fasta_dir,n,name,'.fa')
+    b=find_sample_file(per_dir,n,name,'.csv')
+    result=dict(sample_number=n,sequencing_well=sample['sequencing_well'],
+        sample_name=name,identification='unresolved',identified_idt_well='',
+        identified_insert='',chain='',median_consensus_pct='',
+        plasmid_integrity='',exact_matches='',closest_matches='',notes='')
+    if not f:
+        result.update(identification='missing FASTA',notes='No sequence available')
+        return result,None
+    try:
+        seq=get_seq(f)
+        exact=[well for well,(_,ref) in eblocks.items()
+               if matching_reference(well,ref,seq,aligner) is not None]
+        result['exact_matches']='; '.join(f'{well} ({eblocks[well][0]})' for well in exact)
+        if not exact:
+            top=[]
+            for well in _rank_kmers(seq,eblocks):
+                stats=evaluate(aligner,eblocks[well][1],seq)
+                top.append((stats['identity_pct'],stats['coverage_pct'],well))
+            top.sort(reverse=True)
+            result.update(identification='no accepted exact match',
+                          closest_matches='; '.join(f'{w}: {ident:.2f}% identity, {cov:.1f}% coverage'
+                                                    for ident,cov,w in top[:5]),
+                          notes='Do not use as identified; inspect nearest matches')
+            return result,None
+        if len(exact)>1:
+            result.update(identification='ambiguous exact match',
+                          notes='Multiple expected eBlocks are sequence-indistinguishable; origin cannot be inferred')
+            return result,None
+        well=exact[0];accepted=classify_reference_match(well,eblocks[well][1],seq,aligner)
+        result.update(identification='unique accepted insert',identified_idt_well=well,
+                      identified_insert=eblocks[well][0],chain='TCRa' if well[0] in 'ABCD' else 'TCRb')
+        if not b:
+            result.update(identification='identified, missing per-base data',notes='Purity cannot be established')
+            return result,None
+        consensus,positions,pct=get_bases(b)
+        median,coverage=_consensus_for_reference(aligner,accepted['sequence'],consensus,pct)
+        integrity,flagged,_=assess_backbone_integrity(aligner,accepted['sequence'],consensus,positions,pct)
+        result.update(median_consensus_pct=median if median is not None else '',
+                      plasmid_integrity=integrity,notes=flagged)
+        if median is None:
+            result['identification']='identified, incomplete per-base coverage'
+            return result,None
+        # No provenance is assigned to an UNKNOWN, even for a unique match.
+        attached=dict(sample,chain=result['chain'],idt_well=well,
+                      insert_name=eblocks[well][0],expected_seq=eblocks[well][1],
+                      assembly_well='',untraced=True)
+        return result,attached
+    except Exception as exc:
+        result.update(identification='analysis error',notes=f'{type(exc).__name__}: {exc}')
+        return result,None
+
 def assess_backbone_integrity(aligner, insert_reference, consensus, positions, percentages):
     """500-base windows entirely outside insert, in per-base positional order.
 
@@ -622,28 +580,9 @@ def assess_backbone_integrity(aligner, insert_reference, consensus, positions, p
     return ('follow up' if flagged else 'intact'),details,windows
 
 
-def read_miniprep_mapping(layout_dir, chain, samples):
-    """Physical colony -> miniprep plate coordinate; fail visibly on layout mismatch."""
-    path=layout_dir/'Miniprep sequencing.xlsx'
-    if not path.exists(): return {}, 'Miniprep layout workbook is missing.'
-    sheets=list(xlsx_rows(path))
-    sheet_num=2 if chain=='TCRa' else 3
-    if len(sheets)<=sheet_num:return {}, f'{chain} miniprep worksheet is missing.'
-    matrix=sheets[sheet_num]
-    mapping={}
-    for row_idx,row in enumerate(matrix[1:9]):
-        for col_idx,raw in enumerate(row[1:13]):
-            colony=str(raw).strip().upper()
-            if not re.fullmatch(r'[A-H](?:1[0-2]|[1-9])C\d+',colony):continue
-            if colony in mapping: return {}, f'Duplicate colony in {chain} miniprep sheet: {colony}.'
-            mapping[colony]='ABCDEFGH'[row_idx]+str(col_idx+1)
-    expected={s['sample_name'] for s in samples}
-    missing=expected-set(mapping)
-    if missing:return {}, f'Miniprep worksheet missing {len(missing)} colonies: {", ".join(sorted(missing)[:6])}. Fix the layout worksheet.'
-    return mapping,None
 
 
-def write_html_report(outpath, chain, plate_id, data_name, concise, samples, rows, miniprep_mapping=None, miniprep_warning=None):
+def write_html_report(outpath, chain, plate_id, data_name, concise, samples, rows, miniprep_mapping=None, miniprep_warning=None, unknown_findings=None):
     """One printable offline report: action matrix plus sequencing plate locator."""
     from html import escape as h
     from collections import Counter
@@ -737,6 +676,8 @@ def write_html_report(outpath, chain, plate_id, data_name, concise, samples, row
                 continue
             r=by_colony.get(colony)
             cls,sub=outcome(r)
+            if r is None:
+                cls,sub='other','Other chain / unassigned'
             observed=r.get('best_candidate_well','') if r else ''
             if cls=='wrong' and observed: sub='Insert '+str(observed)
             title=f'{pos}: {colony}; {sub}; {r.get("notes", "") if r else "not sequenced"}'
@@ -770,26 +711,42 @@ def write_html_report(outpath, chain, plate_id, data_name, concise, samples, row
     <p class="instruction">Switch between the physical plate layouts. Labels give the original colony identifier (or IDT well on the Gibson plate); hover over a well for more information.</p>
     <div class="tabs" role="tablist" aria-label="Plate maps"><button type="button" class="active" onclick="showPlate('seq',this)">Sequencing</button><button type="button" onclick="showPlate('mini',this)">Miniprep</button><button type="button" onclick="showPlate('gib',this)">Gibson assembly</button></div>
     <div id="plate-seq" class="plate-panel"><p class="instruction">Sequencing sample positions (packed by sample number).</p><div class="plate-scroll"><div class="plate-heading">{headings}</div><div class="plate-grid">{sequencing_plate}</div></div></div>
-    <div id="plate-mini" class="plate-panel" hidden><p class="instruction">Original miniprep positions from the workbook. These are NOT sequencing positions.</p><div class="plate-scroll"><div class="plate-heading">{headings}</div>{miniprep_content}</div></div>
+    <div id="plate-mini" class="plate-panel" hidden><p class="instruction">Physical miniprep locations from the optional PLATEID_miniprep.csv map (not sequencing positions).</p><div class="plate-scroll"><div class="plate-heading">{headings}</div>{miniprep_content}</div></div>
     <div id="plate-gib" class="plate-panel" hidden><p class="instruction">Assembly positions after the documented eBlock well relocations. Each well shows its original IDT well and best available colony or next action.</p><div class="plate-scroll"><div class="plate-heading">{headings}</div><div class="plate-grid">{gibson_plate}</div></div></div>
     <div class="legend"><span><i class="dot use"></i>Correct, pure / ready</span><span><i class="dot wrong"></i>Correct insert in unexpected colony</span><span><i class="dot purify"></i>Correct, purify</span><span><i class="dot bad"></i>Mixed / incorrect</span><span><i class="dot failed"></i>Sequencing failed</span><span><i class="dot screen"></i>Screen more</span><span><i class="dot redo"></i>Retransform</span><span><i class="dot check"></i>Check input</span></div></section>'''
     stat=f'''<div class="stats"><div><strong>{len(concise)}</strong><span>Intended inserts</span></div><div><strong>{use_n}</strong><span>Ready-to-use candidates</span></div><div><strong>{pur_n}</strong><span>Need purification</span></div><div><strong>{work_n}</strong><span>Need additional work</span></div></div>'''
+    unknown_html=''
+    if unknown_findings:
+        items=[]
+        for finding in unknown_findings:
+            identification=finding['identification']
+            insert=finding.get('identified_insert') or 'Not uniquely identified'
+            chain_of_hit=finding.get('chain') or 'Unknown chain'
+            notes=finding.get('exact_matches') or finding.get('closest_matches') or finding.get('notes')
+            items.append(f'<tr><td>{fmt(finding["sequencing_well"])} / UNKNOWN</td>'
+                         f'<td><b>{fmt(identification)}</b><div class="minor">{fmt(chain_of_hit)} · {fmt(insert)}</div></td>'
+                         f'<td>{fmt(finding.get("median_consensus_pct"))}% · {fmt(finding.get("plasmid_integrity"))}</td>'
+                         f'<td>{fmt(notes)}</td></tr>')
+        unknown_html='<section class="section"><h2>Untraced sample identification</h2><p class="instruction">A unique insert match identifies sequence content, not the physical origin of the colony. Independently confirm the patch identity before proceeding.</p><table><thead><tr><th>Sequencing well</th><th>Identification</th><th>Purity / backbone</th><th>Evidence</th></tr></thead><tbody>'+''.join(items)+'</tbody></table></section>'
     html=f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{h(chain)} sequencing — action report</title>
 <style>
 :root{{--ink:#1e293b;--muted:#617084;--line:#dce3eb;--bg:#f6f8fb}}
 *{{box-sizing:border-box}}body{{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;color:var(--ink);background:var(--bg);margin:0;line-height:1.42}}main{{max-width:1180px;margin:auto;padding:30px 24px 80px}}header{{margin:0 0 24px}}h1{{font-size:30px;letter-spacing:-.03em;margin:0}}.meta{{color:var(--muted);margin:6px 0 0}}.stats{{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:23px 0 30px}}.stats>div{{background:white;border:1px solid var(--line);border-radius:10px;padding:16px}}.stats strong{{display:block;font-size:30px}}.stats span{{font-size:13px;color:var(--muted)}}.section,.plate-section{{background:white;border:1px solid var(--line);border-radius:12px;margin:18px 0;padding:20px 22px;break-inside:avoid}}h2{{font-size:19px;margin:0;display:flex;align-items:center;gap:10px}}.n{{font-size:13px;font-weight:600;background:#f0f3f7;border-radius:50px;padding:2px 9px}}.instruction{{margin:8px 0 15px;color:#4c5867;font-size:14px}}table{{border-collapse:collapse;width:100%;table-layout:fixed}}td,th{{text-align:left;padding:11px 10px;border-top:1px solid var(--line);vertical-align:top;font-size:14px;overflow-wrap:anywhere}}th{{color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase}}th:first-child,td:first-child{{width:35%}}td small{{display:block;color:var(--muted);font-size:12px;margin-top:2px}}.minor{{color:#526276;font-size:12px;margin-top:4px}}.warning{{color:#8c3c10;background:#fff3e8;border-left:3px solid #e8a04c;padding:6px 8px;margin-top:6px;font-size:12px}}.dot{{display:inline-block;width:11px;height:11px;border-radius:3px;flex-shrink:0}}.use{{background:#c7e8d3}}.wrong{{background:#ffd8a9}}.purify{{background:#f5e3a8}}.screen{{background:#d7e7fc}}.redo{{background:#e9ced3}}.check{{background:#eadff9}}.other{{background:#eff1f4}}.bad{{background:#d3d8e0}}.failed{{background:#697383;color:white}}.empty{{background:#f8fafc}}.plate-scroll{{overflow-x:auto;padding-bottom:5px}}.plate-grid{{display:grid;grid-template-columns:repeat(12,minmax(66px,1fr));gap:4px;min-width:830px}}.plate-heading{{display:grid;grid-template-columns:repeat(12,1fr);min-width:830px;gap:4px;text-align:center;margin-bottom:5px;color:var(--muted);font-size:12px;font-weight:600}}.well{{min-height:72px;border-radius:6px;border:1px solid #cdd5dd;padding:6px;text-align:center;position:relative}}.well-pos{{font-size:10px;display:block;color:#526276;text-align:left}}.well strong{{font-size:11px;display:block;margin-top:4px}}.well small{{font-size:10px;display:block;color:#526276}}.legend{{display:flex;flex-wrap:wrap;gap:14px;font-size:12px;margin:14px 0 0;color:#45556a}}.legend span{{display:flex;align-items:center;gap:5px}}.tabs{{display:flex;gap:7px;margin:15px 0 20px}}.tabs button{{font:inherit;background:#e8eef6;border:1px solid #ccd6e1;border-radius:8px;padding:9px 15px;cursor:pointer}}.tabs button.active{{background:#245783;color:white}}.plate-panel[hidden]{{display:none}}.footer{{font-size:12px;color:var(--muted);margin-top:20px}}@media(max-width:700px){{main{{padding:16px}}.stats{{grid-template-columns:repeat(2,1fr)}}.section{{padding:14px}}th:first-child,td:first-child{{width:40%}}}}@media print{{body{{background:white}}main{{max-width:none;padding:0}}.section,.plate-section,.stats>div{{border-color:#ccc}}.plate-section{{break-before:page}}.well,.dot{{print-color-adjust:exact;-webkit-print-color-adjust:exact}}}}
 </style></head><body><main><header><h1>{h(chain)} plasmid sequencing</h1><p class="meta">Plate {h(plate_id)} · {h(data_name)} · {len(samples)} sequencing samples · One decision per eBlock</p></header>{stat}
-<div class="section"><h2>Action plan</h2><p class="instruction">Use the preferred colony for each eBlock. An insert with a usable colony does not also require purification. Orange source discrepancies require identity confirmation. Backbone warnings override a ready-to-use designation until resolved.</p></div>
+{unknown_html}<div class="section"><h2>Action plan</h2><p class="instruction">Use the preferred colony for each eBlock. An insert with a usable colony does not also require purification. Orange source discrepancies require identity confirmation. Backbone warnings override a ready-to-use designation until resolved.</p></div>
 {''.join(action_sections)}
 {gallery}
 <p class="footer">Sequence acceptance: full-length expected eBlock, approved synonymous changes and TCRb junction substitution; median consensus &gt;{PURE_MEDIAN_THRESHOLD}% for use or &gt;{USABLE_MEDIAN_THRESHOLD}% for purification. Backbone homogeneity screen: {BACKBONE_WINDOW_BP}-bp windows outside insert, median &ge;{BACKBONE_MIN_MEDIAN_CONSENSUS}%. “Intact” denotes a passing homogeneity screen, not independent structural validation. Provider Fail is treated as no plasmid.</p></main><script>function showPlate(id,button){{document.querySelectorAll('.plate-panel').forEach(x=>x.hidden=true);document.getElementById('plate-'+id).hidden=false;document.querySelectorAll('.tabs button').forEach(b=>b.classList.remove('active'));button.classList.add('active');}}</script></body></html>'''
     outpath.write_text(html, encoding='utf-8')
 
-def write_actionable_reports(data_dir, all_eblocks, layouts, chain_map, diagnostics=False):
-    plate_id,chain=select_chain(data_dir,chain_map)
+def write_actionable_reports(data_dir, all_eblocks, layouts, chain, diagnostics=False,
+                             plate_samples=None, miniprep_mapping=None, unknown_findings=None):
+    plate_id=plate_id_from_folder(data_dir)
+    if chain not in ('TCRa','TCRb'):raise ValueError(f'Invalid chain: {chain}')
     current={w:(name,ref) for w,(name,ref) in all_eblocks.items()
              if ('TCRa' if w[0] in 'ABCD' else 'TCRb')==chain}
-    samples=sorted((x for x in layouts if x['plate']==chain),key=lambda x:x['sample_number'])
+    samples=sorted((x for x in layouts if x.get('chain',x['plate'])==chain),
+                   key=lambda x:x['sample_number'])
     outdir=data_dir/'results';outdir.mkdir(exist_ok=True)
     detaildir=outdir/'diagnostics'
     if diagnostics: detaildir.mkdir(exist_ok=True)
@@ -805,16 +762,19 @@ def write_actionable_reports(data_dir, all_eblocks, layouts, chain_map, diagnost
         sn=sm['sample_name'];n=sm['sample_number'];expected=sm['idt_well']
         rec=summary.get(n) if summary else None
         result=dict(sample_number=n,sample_name=sn,original_assembly_well=sm['assembly_well'],
-                    original_idt_well=expected, sequencing_status=(rec or {}).get('status','unknown'),
+                    original_idt_well='' if sm.get('untraced') else expected,
+                    sequencing_status=(rec or {}).get('status','unknown'),
                     decision='review',notes='')
         if rec and rec['name']!=sn:
             result.update(decision='review',notes='Summary sample identifier disagrees with layout')
-            rows.append(result);samples_by_expected[expected].append(result)
+            rows.append(result)
+            if not sm.get('untraced'):samples_by_expected[expected].append(result)
             print(f'    [{progress_index}/{len(samples)}] {sn}: {result["decision"]}', flush=True)
             continue
         if rec and rec['status'].lower()=='fail':
             result.update(decision='failed',notes='Provider Fail interpreted as plasmid absent')
-            rows.append(result);samples_by_expected[expected].append(result)
+            rows.append(result)
+            if not sm.get('untraced'):samples_by_expected[expected].append(result)
             print(f'    [{progress_index}/{len(samples)}] {sn}: {result["decision"]}', flush=True)
             continue
         f=find_sample_file(fasta_dir,n,sn,'.fasta') or find_sample_file(fasta_dir,n,sn,'.fa')
@@ -823,7 +783,8 @@ def write_actionable_reports(data_dir, all_eblocks, layouts, chain_map, diagnost
                       per_base_file=str(b.relative_to(data_dir)) if b else '')
         if not f or not b:
             result.update(decision='review',notes='Missing FASTA or per-base file')
-            rows.append(result);samples_by_expected[expected].append(result)
+            rows.append(result)
+            if not sm.get('untraced'):samples_by_expected[expected].append(result)
             print(f'    [{progress_index}/{len(samples)}] {sn}: {result["decision"]}', flush=True)
             continue
         try:
@@ -861,10 +822,10 @@ def write_actionable_reports(data_dir, all_eblocks, layouts, chain_map, diagnost
                 if median is None:
                     result.update(decision='review',notes='Exact insert in FASTA, but per-base insert location incomplete')
                 elif median>PURE_MEDIAN_THRESHOLD:
-                    result.update(decision='ready' if expected in same_chain else 'wrong_well_ready',
+                    result.update(decision='ready' if expected in same_chain and not sm.get('untraced') else 'wrong_well_ready',
                                   notes='Full-length accepted insert; synonymous: '+approved['synonymous_changes']+('; allowed TCRb junction G->A' if uses_variant else ''))
                 elif median>USABLE_MEDIAN_THRESHOLD:
-                    result.update(decision='purify' if expected in same_chain else 'wrong_well_purify',
+                    result.update(decision='purify' if expected in same_chain and not sm.get('untraced') else 'wrong_well_purify',
                                   notes='Full-length accepted insert; synonymous: '+approved['synonymous_changes']+('; allowed TCRb junction G->A' if uses_variant else ''))
                 else:
                     result.update(decision='inadequate',notes='Exact insert but consensus too mixed')
@@ -901,7 +862,8 @@ def write_actionable_reports(data_dir, all_eblocks, layouts, chain_map, diagnost
                 # keep complete ranked evidence quiet by default
         except Exception as ex:
             result.update(decision='review',notes=f'Analysis error: {type(ex).__name__}: {ex}')
-        rows.append(result);samples_by_expected[expected].append(result)
+        rows.append(result)
+        if not sm.get('untraced'):samples_by_expected[expected].append(result)
         print(f'    [{progress_index}/{len(samples)}] {sn}: {result["decision"]}', flush=True)
     if diagnostics: output_csv(detaildir/'colony_diagnostics.csv',DETAIL_FIELDS,rows)
     action_rows=[]
@@ -934,6 +896,7 @@ def write_actionable_reports(data_dir, all_eblocks, layouts, chain_map, diagnost
             # Identical reference constructs are not distinguishable by insert sequence.
             same_seq=[w for w,(nm,s) in all_eblocks.items() if s==ref]
             if len(same_seq)>1:reason+='; same-sequence references: '+', '.join(same_seq)
+            if best['sample_name']=='UNKNOWN':reason+='; UNKNOWN source: independently verify identity and colony provenance before use'
         elif not expected_samples:
             action='SCREEN MORE COLONIES';reason='NO SEQUENCING SAMPLE: screen saved colonies; if none exist, retransform Gibson assembly'
         elif any(r['decision']=='review' for r in expected_samples):
@@ -985,8 +948,10 @@ def write_actionable_reports(data_dir, all_eblocks, layouts, chain_map, diagnost
     filename=outdir/f'{chain}_ACTIONS.csv'
     output_csv(filename,fields,concise)
     report_path=outdir/f'{chain}_REPORT.html'
-    miniprep_mapping,miniprep_warning=read_miniprep_mapping(Path(__file__).resolve().parent / "layouts",chain,samples)
-    write_html_report(report_path,chain,plate_id,data_dir.name,concise,samples,rows,miniprep_mapping,miniprep_warning)
+    miniprep_warning=None if miniprep_mapping else 'No miniprep layout supplied (optional PLATEID_miniprep.csv).'
+    write_html_report(report_path,chain,plate_id,data_dir.name,concise,
+                      plate_samples or samples,rows,miniprep_mapping,miniprep_warning,
+                      unknown_findings=unknown_findings)
     totals=Counter(r['ACTION'] for r in concise)
     # Remove only the obsolete output files created by previous versions.
     oldfiles=['colony_results.csv','insert_summary.csv','verified_good_and_pure.csv',

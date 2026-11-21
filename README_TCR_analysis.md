@@ -1,48 +1,77 @@
-# TCR plasmid sequencing analysis
+# TCR plasmid sequencing — standardized layouts
 
-## Setup
+Install Biopython once: `py -m pip install biopython`.
 
-Install Python and BioPython: `py -m pip install biopython`
+## Layouts for every sequencing plate
 
-Put `analyze_tcr_plasmids.py` in a working folder with:
+Create one **required sequencing CSV** and one **optional miniprep CSV** for each sequencing plate ID. Both use precisely the same two-column format:
 
-- `layouts/IDT-eBlocks_v4.xlsx`
-- `layouts/Miniprep sequencing.xlsx`
-- `10282026_1198368/` (or another `DATE_PLATEID` folder), containing `1198368_summary.csv`, `1198368_FASTA_FILES/` and `1198368_PER_BASE_DATA/`
-- `10282026_1198373/` (or another `DATE_PLATEID` folder), containing the equivalent TCRβ files
+```csv
+well,sample_name
+A1,A1C1
+A2,B1C1C3
+A3,Blank
+```
 
-Run `py analyze_tcr_plasmids.py` to process all detected datasets. To process just one, use `py analyze_tcr_plasmids.py --data-folder 10282026_1198373`.
+- `well` is the physical well on **that** plate (A1 through H12).
+- `sample_name` is the original colony identifier (`A1C1`, restreaked `B1C1C3`, `unknown`, etc.).
+- `Blank` or an empty name means no sample. You may include all 96 positions or just occupied wells.
+- The sequencing well automatically determines sample number (A1=1, B1=13, H12=96).
+- The optional miniprep CSV gives the location of the **same sample names** on their independently arranged miniprep plate.
+- The original cloning relocations (e.g., assembly D2 → IDT A10) remain recognized.
+- TCRα and TCRβ may coexist on any plate.
 
-## Outputs (two per plate)
+**No third CSV column is required.** The miniprep plate is provided as its own 96-well map.
 
-- **`results/TCRa_REPORT.html` / `results/TCRb_REPORT.html`**: the primary, browser-readable action plan, grouped by decision, including preferred colonies, important warnings, and an interactive gallery of three 96-well layouts. Open with any web browser; it also prints to PDF.
-- **`results/TCRa_ACTIONS.csv` / `results/TCRb_ACTIONS.csv`**: sortable data with one row per intended eBlock; includes alternative good and purification candidates.
+## Folder structure
 
-The old text summary is removed when you rerun the script. Live sample-by-sample terminal progress remains enabled. Optional detailed colony-level output is available with `--diagnostics`.
+```text
+working_folder/
+  analyze_tcr_plasmids.py
+  layouts/
+    IDT-eBlocks_v4.xlsx
+    1198368_layout.csv         # sequencing map
+    1198368_miniprep.csv       # optional miniprep map
+    1198373_layout.csv
+    1198373_miniprep.csv
+    NEWPLATEID_layout.csv
+    NEWPLATEID_miniprep.csv    # optional
+  10282026_1198368/
+    1198368_summary.csv
+    1198368_FASTA_FILES/
+    1198368_PER_BASE_DATA/
+  DATE_NEWPLATEID/
+    ...
+```
 
-## Plate gallery
+The ZIP includes **converted layouts for both original plates** (all four CSVs), made from your previous four-sheet Excel workbook. Place those CSVs in `layouts/`. The original `Miniprep sequencing.xlsx` can remain for reference, but the script no longer reads it.
 
-The HTML report has three switchable plate views:
+The included `mixed_plate_layout.csv` represents your new 67-sample plate. Rename it to `NEWPLATEID_layout.csv` with the actual plate ID; create `NEWPLATEID_miniprep.csv` only when you have a miniprep map.
 
-1. **Sequencing**: locations on the contiguous sequencing submission plate, color-coded by the result of each colony. Failed reads, incorrect/highly mixed, correct-but-needing-purification, correct pure and correct unexpected-insert results are shown separately.
-2. **Miniprep**: the same colony results at their actual miniprep positions, read from the **third worksheet for TCRa** and **fourth worksheet for TCRb** of `layouts/Miniprep sequencing.xlsx`. The report refuses to display an unverified mapping if identifiers are missing or inconsistent.
-3. **Gibson assembly**: the downstream decision for each intended construct at its Gibson assembly well, honoring the IDT relocation instructions for rows D/H. Each well shows the original IDT position and preferred colony or needed action.
+## Run
 
-Hover over a well to see more information. Use the tabs above the plate to switch views. The HTML works offline. **The ZIP includes the corrected workbook**, which should be saved as `layouts/Miniprep sequencing.xlsx`, replacing the earlier version. Keep `layouts/IDT-eBlocks_v4.xlsx` as before.
+To process all dataset folders with matching plate layouts:
 
-## Decisions
+```powershell
+py analyze_tcr_plasmids.py
+```
 
-- **Ready to use**: accepted full-length insert, median insert consensus strictly above 98%; proceed from the indicated patch colony *only if backbone QC has no unresolved warning*.
-- **Correct insert found in an unexpected colony**: accepted insert from another mapped original well; confirm sample/patch provenance before use.
-- **Purify and screen**: accepted insert with median consensus strictly above 90%, but not above 98%; pick and sequence a single colony from the source sample.
-- **Screen more colonies**: no accepted candidate among the sequenced colonies; screen others from the transformation if available, otherwise retransform the existing Gibson assembly.
-- **Retransform Gibson**: no acceptable clone was recovered; retransform the existing Gibson assembly and screen fresh colonies.
-- **Check sequencing inputs**: the sequencing files or identifiers were missing/inconsistent.
+To process one:
 
-Each eBlock is assigned one prioritized action: a ready colony takes precedence over a purification candidate. The HTML flags selected colonies if any 500-bp backbone window (excluding insert bases) has median consensus below 99%. Such colonies must be followed up before progression. This consensus test does **not** by itself verify full-plasmid structure.
+```powershell
+py analyze_tcr_plasmids.py --data-folder 11212026_1234567
+```
 
-Approved sequence exceptions include the exact TCRβ junction G→A and synonymous substitutions from the specified start codon, but no nonsynonymous changes or indels. Provider-reported `Fail` is treated as plasmid absent. Thresholds and plate-to-chain mapping are editable near the top of the script. New plates can also be assigned by `--plate-chain 1234567=TCRa`.
+Optional `--diagnostics` writes detailed colony-level evidence. Sequence-purity thresholds at the script's top remain adjustable. **There is no plate-chain map or `--plate-chain` argument.** Each sample determines its own TCR chain.
 
-### Unexpected-colony result wording
+## Output
 
-The report heading **Correct insert found in an unexpected colony** means that the colony contains a match to an eBlock other than the one assigned to its source sample. Recover it using the original colony identifier on the patch plate and confirm its identity by sequencing an independently recovered isolate before proceeding. If purity is insufficient, isolate and sequence a pure clone first.
+Inside each dataset's `results/`:
+
+- `TCRa_REPORT.html`, `TCRb_REPORT.html`: human-readable decisions and a gallery of sequencing, miniprep (if provided), and Gibson plates.
+- `TCRa_ACTIONS.csv`, `TCRb_ACTIONS.csv`: one action per intended eBlock.
+- `UNKNOWN_IDENTIFICATION.csv`: only when an unknown sample occurs; unique sequence identification or explicit ambiguity and nearest matches.
+
+The script shows per-sample progress. It still accepts full-length expected inserts with the defined TCRβ junction G→A variant and synonymous substitutions. Insert consensus >98% is ready; >90% can be purified. Outside-insert 500 bp median-consensus windows below 99% are flagged. Provider-reported `Fail` is treated as no plasmid.
+
+An identified `unknown` sequence does **not** independently establish physical colony provenance; confirm the recovered isolate before expansion.
