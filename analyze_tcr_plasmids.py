@@ -13,10 +13,14 @@ from Bio.Align import PairwiseAligner
 from Bio.Seq import Seq
 
 # ====================== USER CONFIGURATION =============================
-PURE_MEDIAN_THRESHOLD = 98.0     # strictly greater than 98% is 'pure'
+PURE_MEAN_THRESHOLD = 98.0       # strictly >98% is pure, as specified for this workflow
+RECOVERABLE_MEAN_THRESHOLD = 90.0  # 90% through 98% needs a supported recovery source
 BACKBONE_WINDOW_BP = 500
 BACKBONE_MIN_MEDIAN_CONSENSUS = 99.0  # flag windows STRICTLY below 99%
-USABLE_MEDIAN_THRESHOLD = 90.0   # strictly greater than 90% can be purified
+USABLE_MEAN_THRESHOLD = 65.0     # 65% <= insert mean <99% merits restreak purification
+NEIGHBOR_MINOR_ALLELE_THRESHOLD = 5.0  # percent at discriminating positions
+NEIGHBOR_MIN_INFORMATIVE_SITES = 12
+NEIGHBOR_MIN_SUPPORTING_FRACTION = 0.50
 REQUIRED_IDENTITY_PERCENT = 100.0 # strict nucleotide identity
 MIN_EXPECTED_COVERAGE = 100.0   # require full-length intended eBlock
 # The ONLY exception: TCRb eBlock junction, 5th base from 3' end, G -> A.
@@ -29,12 +33,7 @@ DIAGNOSTIC_KMER_SIZE = 15
 DIAGNOSTIC_TOP_CANDIDATES = 8
 # Explicitly failed sequencing is treated as no plasmid, per user assumption.
 FAIL_MEANS_NO_PLASMID = True
-# Each sequencing submission/plate contains ONE chain. Add new IDs here.
-# IDs are extracted from the DATE_PLATEID dataset folder name.
-PLATE_CHAIN_MAP = {
-    '1198368': 'TCRa',
-    '1198373': 'TCRb',
-}
+# Each sequencing plate now uses layouts/PLATEID_layout.csv, regardless of chain.
 # Local alignment penalties: prefer a nearly complete matching eBlock.
 ALIGN_MATCH, ALIGN_MISMATCH, ALIGN_GAP_OPEN, ALIGN_GAP_EXTEND = 2, -3, -6, -1
 # =========================================================================
@@ -47,13 +46,13 @@ RELOCATIONS = {
 }
 COLONY_FIELDS = ['data_folder','plate','sample_number','sample_name','colony','assembly_well',
  'idt_well','insert_name','sequencing_status','sequencing_size','fasta_file','per_base_file','status','reason',
- 'median_consensus_pct','mean_consensus_pct','minimum_consensus_pct',
+ 'mean_consensus_pct','minimum_consensus_pct',
  'bases_below_98pct','bases_below_90pct','region_start_1based','region_end_1based',
  'expected_length_bp','aligned_expected_bp','coverage_pct','identity_pct',
  'matches','mismatches','insertions_bp','deletions_bp','strand',
  'best_other_insert','best_other_identity_pct','best_other_coverage_pct','allowed_junction_variant','synonymous_mismatches','synonymous_changes']
 INSERT_FIELDS = ['data_folder','chain','idt_well','assembly_well','insert_name',
- 'status','preferred_sample','preferred_colony','preferred_median_consensus_pct',
+ 'status','preferred_sample','preferred_colony','preferred_mean_consensus_pct',
  'preferred_identity_pct','colonies_on_layout','colonies_with_files',
  'verified_colonies','purify_colonies','other_or_failed_colonies','sequencing_failed_colonies','notes']
 
@@ -92,11 +91,151 @@ def xlsx_rows(path):
             yield rows
 
 
-def build_layouts(layout_dir):
+def named_xlsx_sheets(path):
+    """Extract sheet *names* and cells; supports shared strings and inline strings.
+
+    The spreadsheet's visible worksheet names, rather than sheet1.xml order,
+    define the five required plate maps.
+    """
+    with zipfile.ZipFile(path) as archive:
+        workbook=ET.fromstring(archive.read('xl/workbook.xml'))
+        relationships=ET.fromstring(archive.read('xl/_rels/workbook.xml.rels'))
+        targets={r.attrib['Id']:r.attrib['Target'].lstrip('/') for r in relationships}
+        sheets=[]
+        for node in workbook.findall('.//m:sheets/m:sheet',NS):
+            relid=node.attrib.get('{%s}id'%NS['r'])
+            target=targets.get(relid,'')
+            if not target.startswith('xl/'):target='xl/'+target
+            sheets.append((node.attrib['name'],target))
+        shared=[]
+        if 'xl/sharedStrings.xml' in archive.namelist():
+            strings=ET.fromstring(archive.read('xl/sharedStrings.xml'))
+            shared=[''.join(n.text or '' for n in si.iter('{%s}t'%NS['m'])) for si in strings]
+        result={}
+        for sheet_name,target in sheets:
+            page=ET.fromstring(archive.read(target))
+            cells={}
+            for c in page.findall('.//m:sheetData/m:row/m:c',NS):
+                ref=c.attrib['r'];v=c.find('m:v',NS)
+                raw=v.text if v is not None else ''
+                if c.attrib.get('t')=='s' and raw:raw=shared[int(raw)]
+                elif c.attrib.get('t')=='inlineStr':
+                    inline=c.find('m:is',NS)
+                    raw=''.join(n.text or '' for n in inline.iter('{%s}t'%NS['m'])) if inline is not None else ''
+                cells[ref]=str(raw or '').strip()
+            result[sheet_name]=cells
+    return result
+
+
+def workbook_plate_map(cells, sheet_name):
+    """Accept standard A-H by 1-12 grid OR well/sample_name two-column table."""
+    if not any(value.strip() and value.upper() not in ('BLANK','EMPTY','-') for value in cells.values()):
+        return {}
+    valid=lambda v: bool(re.fullmatch(r'[A-H](?:[1-9]|1[0-2])',v))
+    rows=defaultdict(dict)
+    for addr,value in cells.items():
+        match=re.fullmatch(r'([A-Z]+)(\d+)',addr)
+        if match:rows[int(match.group(2))][match.group(1)]=value
+    for rownum,columns in sorted(rows.items()):
+        labels={col:val.strip().lower().replace(' ','_') for col,val in columns.items()}
+        wells=[col for col,label in labels.items() if label in ('well','position','plate_well')]
+        names=[col for col,label in labels.items() if label in ('sample_name','sample','colony','name','insert')]
+        if wells and names:
+            out={}
+            for idx in range(rownum+1,max(rows)+1):
+                well=rows[idx].get(wells[0],'').upper();sample=rows[idx].get(names[0],'').upper()
+                if not well and not sample:continue
+                if not valid(well):raise ValueError(f'{sheet_name}: invalid well {well!r}, row {idx}')
+                if well in out:raise ValueError(f'{sheet_name}: duplicate well {well}')
+                if sample and sample not in ('BLANK','EMPTY','-'):out[well]=sample
+            return out
+    as_matrix={}
+    for row in range(2,15):
+        if cells.get(f'A{row}','').upper()!='A':continue
+        if not all(cells.get(f'A{row+i}','').upper()==chr(65+i) for i in range(8)):
+            continue
+        if not all(cells.get(f'{chr(66+c)}{row-1}','') in ('',str(c+1)) for c in range(12)):
+            continue
+        for i in range(8):
+            label=chr(65+i)
+            for col in range(1,13):
+                value=cells.get(f'{chr(65+col)}{row+i}','').upper()
+                if value and value not in ('BLANK','EMPTY','-'):
+                    as_matrix[f'{label}{col}']=value
+        return as_matrix
+    # A1-L8 grid without row/column labels.
+    if not as_matrix and any(cells.get(f'{chr(65+i)}1','') for i in range(12)):
+        for i in range(8):
+            for col in range(1,13):
+                value=cells.get(f'{chr(64+col)}{i+1}','').upper()
+                if value and value not in ('BLANK','EMPTY','-'):
+                    as_matrix[f'{chr(65+i)}{col}']=value
+        if as_matrix and not valid(next(iter(as_matrix.values()))):
+            return as_matrix
+    raise ValueError(f'{sheet_name}: expected a 96-well grid or well/sample_name table')
+
+
+def read_run_workbook(path):
+    book=named_xlsx_sheets(path)
+    required=('IDT-eBlocks','Miniprep Plate','Sequencing Plate','Patches','Glycerols')
+    missing=[name for name in required if name not in book]
+    if missing:raise ValueError(f'{path.name}: missing required tabs: {", ".join(missing)}')
+    maps={name:workbook_plate_map(book[name],name)
+          for name in ('Miniprep Plate','Sequencing Plate')}
+    maps['Patches']=read_colony_list(book['Patches'],'Patches')
+    maps['Glycerols']=read_colony_list(book['Glycerols'],'Glycerols')
+    maps['IDT-eBlocks']=book['IDT-eBlocks']
+    return maps
+
+
+def read_colony_list(cells,sheet_name):
+    """A1 header Colony; A2 onward exact IDs, without physical well positions."""
+    if cells.get('A1','').strip().lower()!='colony':
+        raise ValueError(f'{sheet_name}: A1 must contain the header Colony')
+    unexpected=[address for address,value in cells.items()
+                if re.fullmatch(r'[B-Z]+\d+',address) and value.strip()]
+    if unexpected:
+        raise ValueError(f'{sheet_name}: only column A is allowed (found {unexpected[:4]})')
+    names=set()
+    for address,value in cells.items():
+        if not re.fullmatch(r'A\d+',address) or address=='A1':continue
+        name=value.strip().upper()
+        if name in ('','BLANK','EMPTY','-'):continue
+        if not re.fullmatch(r'[A-H](?:[1-9]|1[0-2])C\d+(?:C\d+)?',name):
+            raise ValueError(f'{sheet_name}: invalid colony identifier {value!r} in {address}')
+        if name in names:raise ValueError(f'{sheet_name}: duplicate colony {name}')
+        names.add(name)
+    return names
+
+
+def references_from_run_workbook(idt_cells, fallback=None):
+    """IDT tab may embed well/name/sequence or show well/name plate layout.
+
+    Only use a separate IDT-eBlocks_v4.xlsx if sequence strings are absent.
+    """
+    rows=defaultdict(dict)
+    for address,value in idt_cells.items():
+        m=re.fullmatch(r'([A-Z]+)(\d+)',address)
+        if m:rows[int(m.group(2))][m.group(1)]=value
+    embedded={}
+    for row in rows.values():
+        values=[row.get(k,'') for k in ('A','B','C')]
+        if re.fullmatch(r'[A-H](?:[1-9]|1[0-2])',values[0].upper()) and re.fullmatch('[ACGTacgt]+',re.sub(r'\s+','',values[2])):
+            embedded[values[0].upper()]=(values[1],re.sub(r'\s+','',values[2]).upper())
+    if embedded:
+        return embedded
+    if fallback is None:raise ValueError('IDT-eBlocks tab must contain DNA sequences (well,name,sequence), or supply layouts/IDT-eBlocks_v4.xlsx')
+    map_ids=workbook_plate_map(idt_cells,'IDT-eBlocks')
+    for well,name in map_ids.items():
+        if well not in fallback or fallback[well][0].upper()!=name.upper():
+            raise ValueError(f'IDT-eBlocks {well}: {name} differs from reference workbook')
+    return {well:fallback[well] for well in map_ids}
+
+
+def load_eblocks(layout_dir):
     idt_file = layout_dir/'IDT-eBlocks_v4.xlsx'
-    plate_file = layout_dir/'Miniprep sequencing.xlsx'
-    if not idt_file.exists() or not plate_file.exists():
-        raise FileNotFoundError('Place both IDT-eBlocks_v4.xlsx and Miniprep sequencing.xlsx in layouts/')
+    if not idt_file.exists():
+        raise FileNotFoundError(f'Missing required eBlock reference workbook: {idt_file}')
     eblocks = {}
     for sheet in xlsx_rows(idt_file):
         for r in sheet[1:]:
@@ -105,30 +244,147 @@ def build_layouts(layout_dir):
                 seq = re.sub(r'\s+','',seq).upper()
                 if not re.fullmatch('[ACGT]+',seq): raise ValueError('Invalid eBlock DNA: '+name)
                 eblocks[well.strip().upper()] = (name.strip(),seq)
-    layouts = []
-    # Only the first two worksheets are sequencing sample lists.
-    # Worksheets 3 and 4 describe physical miniprep well positions and
-    # must NOT be interpreted as additional sequencing plates.
-    for sheet_idx, sheet in enumerate(xlsx_rows(plate_file)):
-        if sheet_idx >= 2:
-            break
-        plate = 'TCRa' if sheet_idx == 0 else 'TCRb'
-        for r in sheet[1:]:
-            if len(r)<2:continue
-            number = str(r[0]).strip(); name=str(r[1]).strip().upper()
-            m = re.fullmatch(r'([A-H](?:1[0-2]|[1-9]))C(\d+)',name)
-            if not m:continue
-            well,colony=m.group(1),m.group(2)
-            original = RELOCATIONS.get(well,well)
-            if original not in eblocks:raise ValueError(f'{plate} {name}: unmapped original {original}')
-            insert_name,insert_seq = eblocks[original]
-            chain = 'TCRa' if original[0] in 'ABCD' else 'TCRb'
-            if chain != plate:raise ValueError(f'Unexpected chain for {plate} {name}')
-            layouts.append(dict(plate=plate,sample_number=int(float(number)),sample_name=name,
-                colony=int(colony),assembly_well=well,idt_well=original,
-                insert_name=insert_name,expected_seq=insert_seq))
     if len(eblocks)!=60:print(f'WARNING: expected 60 IDT sequences, found {len(eblocks)}',file=sys.stderr)
-    return eblocks, layouts
+    return eblocks
+
+
+INSERT_NAME_PATTERN=re.compile(r'^(?P<subject>\d+)-(?P<a4b7>pos|neg)-TCR(?P<number>\d+)(?P<chain>A|B)$',re.I)
+
+
+def parse_insert_identity(name):
+    match=INSERT_NAME_PATTERN.fullmatch(name.strip())
+    if not match:raise ValueError(f'Invalid TCR eBlock name {name!r}; expected 4009-neg-TCR2A')
+    subject=match['subject'];a4b7=match['a4b7'].lower()
+    tcr_number=int(match['number']);chain='TCRa' if match['chain'].upper()=='A' else 'TCRb'
+    return dict(SUBJECT=subject,A4B7=a4b7,TCR_NUMBER=tcr_number,
+                PAIR_ID=f'{subject}-{a4b7}-TCR{tcr_number}',CHAIN=chain)
+
+
+def validate_pair_references(eblocks):
+    found=defaultdict(dict)
+    for well,(name,_) in eblocks.items():
+        info=parse_insert_identity(name)
+        expected_chain='TCRa' if well[0] in 'ABCD' else 'TCRb'
+        if info['CHAIN']!=expected_chain:
+            raise ValueError(f'{well}: {name} chain conflicts with IDT reference plate position')
+        if info['CHAIN'] in found[info['PAIR_ID']]:
+            raise ValueError(f'Duplicate {info["CHAIN"]} eBlock for {info["PAIR_ID"]}')
+        found[info['PAIR_ID']][info['CHAIN']]=(well,name)
+    missing={pair:group for pair,group in found.items() if len(group)!=2}
+    if missing:
+        print(f'  WARNING: {len(missing)} reference TCR pairs lack an alpha or beta insert',file=sys.stderr)
+    else:
+        print(f'  Reference pairs validated: {len(found)} alpha/beta pairs',flush=True)
+    return found
+
+
+def read_mixed_plate_layout(path, eblocks):
+    """Read any sequencing plate as well,sample_name CSV (physical A1-H12).
+
+    Source identifiers are assembly/eBlock plate well + first colony + optional
+    restreak colony, e.g. B1C1C3. Relocated assembly wells (D2, H4, etc.)
+    are mapped back to their source IDT well before sequence comparison.
+    """
+    with path.open(newline='', encoding='utf-8-sig') as handle:
+        reader=csv.DictReader(handle)
+        if list(reader.fieldnames or [])!=['well','sample_name']:
+            raise ValueError(f'{path}: expected exactly two columns: well,sample_name')
+        found=[]; seen=set(); names=set()
+        for line in reader:
+            physical=(line.get('well') or '').strip().upper()
+            name=(line.get('sample_name') or '').strip().upper()
+            if not re.fullmatch(r'[A-H](?:[1-9]|1[0-2])',physical):
+                raise ValueError(f'{path}: invalid sequencing well {physical!r}')
+            if physical in seen:raise ValueError(f'{path}: duplicate sequencing well {physical}')
+            seen.add(physical)
+            if not name or name=='BLANK':continue
+            if name in names and name!='UNKNOWN':raise ValueError(f'{path}: duplicate sample identifier {name}')
+            names.add(name)
+            num='ABCDEFGH'.index(physical[0])*12+int(physical[1:])
+            m=re.fullmatch(r'([A-H](?:[1-9]|1[0-2]))C(\d+)(?:C(\d+))?',name)
+            if name=='UNKNOWN':
+                found.append(dict(plate='mixed',chain='unknown',sample_number=num,
+                    sequencing_well=physical,sample_name=name,colony='',restreak_colony='',
+                    assembly_well='',idt_well='',insert_name='',expected_seq='',untraced=True))
+                continue
+            if not m:raise ValueError(f'{path}: invalid sample {name!r} in {physical}')
+            source_well, colony, restreak=m.groups()
+            original=RELOCATIONS.get(source_well,source_well)
+            if original not in eblocks:
+                raise ValueError(f'{path}: sample {name} refers to absent IDT well {original}')
+            insert_name,ref=eblocks[original]
+            chain='TCRa' if original[0] in 'ABCD' else 'TCRb'
+            found.append(dict(plate='mixed',chain=chain,sample_number=num,
+                sequencing_well=physical,sample_name=name,colony=int(colony),
+                restreak_colony=int(restreak) if restreak else '',
+                assembly_well=source_well,
+                idt_well=original,insert_name=insert_name,expected_seq=ref,untraced=False))
+    if not found:raise ValueError(f'{path}: no samples found')
+    return sorted(found,key=lambda r:r['sample_number'])
+
+
+def read_miniprep_plate(path):
+    """Optional second physical plate map: well,sample_name (one row per well)."""
+    if not path.is_file():return None
+    with path.open(newline='',encoding='utf-8-sig') as handle:
+        reader=csv.DictReader(handle)
+        if not {'well','sample_name'}.issubset(set(reader.fieldnames or [])):
+            raise ValueError(f'{path}: expected headers well,sample_name')
+        by_colony={};seen_wells=set()
+        for row in reader:
+            well=(row.get('well') or '').strip().upper()
+            name=(row.get('sample_name') or '').strip().upper()
+            if not re.fullmatch(r'[A-H](?:[1-9]|1[0-2])',well):
+                raise ValueError(f'{path}: invalid miniprep position {well!r}')
+            if well in seen_wells:raise ValueError(f'{path}: duplicated miniprep position {well}')
+            seen_wells.add(well)
+            if not name or name=='BLANK':continue
+            if name in by_colony:raise ValueError(f'{path}: duplicate miniprep sample {name}')
+            by_colony[name]=well
+    return by_colony
+
+
+def samples_from_sequencing_map(plate_map,eblocks):
+    """Map physical sequencing wells to eBlocks using colony identifiers."""
+    found=[];seen=set()
+    for physical,name in plate_map.items():
+        name=name.upper()
+        if name in ('BLANK','EMPTY','-',''):continue
+        if name!='UNKNOWN' and name in seen:raise ValueError(f'Duplicate sequencing colony {name}')
+        seen.add(name)
+        num='ABCDEFGH'.index(physical[0])*12+int(physical[1:])
+        if name=='UNKNOWN':
+            found.append(dict(plate='mixed',chain='unknown',sample_number=num,
+                sequencing_well=physical,sample_name=name,colony='',restreak_colony='',
+                assembly_well='',idt_well='',insert_name='',expected_seq='',untraced=True))
+            continue
+        m=re.fullmatch(r'([A-H](?:[1-9]|1[0-2]))C(\d+)(?:C(\d+))?',name)
+        if not m:raise ValueError(f'Sequencing Plate {physical}: invalid colony name {name}')
+        source,colony,restreak=m.groups()
+        original=RELOCATIONS.get(source,source)
+        if original not in eblocks:raise ValueError(f'Sequencing Plate {physical}: {name} has no reference insert')
+        insert,ref=eblocks[original]
+        found.append(dict(plate='mixed',chain='TCRa' if original[0] in 'ABCD' else 'TCRb',
+            sample_number=num,sequencing_well=physical,sample_name=name,
+            colony=int(colony),restreak_colony=int(restreak) if restreak else '',
+            assembly_well=source,idt_well=original,insert_name=insert,
+            expected_seq=ref,untraced=False))
+    if not found:raise ValueError('Sequencing Plate: no colony samples found')
+    return sorted(found,key=lambda s:s['sample_number'])
+
+
+def stock_locator(plate_map):
+    """Return colony name -> physical well, including restreak descendants."""
+    out={}
+    for well,name in plate_map.items():
+        if name in out:raise ValueError(f'Colony {name} occurs twice on one stock plate')
+        out[name]=well
+    return out
+
+
+def source_for_colony(name,locations):
+    if name in locations:return name,locations[name]
+    return '',''
 
 
 def get_seq(path):
@@ -151,6 +407,70 @@ def get_bases(path):
             positions.append(pos);seq.append(base);percentages.append(percent)
     if not seq:raise ValueError('No usable base calls in '+str(path))
     return ''.join(seq),positions,percentages
+
+
+def get_alleles(path):
+    """Read A/C/G/T percent profiles in exactly the same row order as get_bases."""
+    profiles=[]
+    with path.open(newline='',encoding='utf-8-sig') as f:
+        reader=csv.DictReader(f)
+        cols={base:f'{base} (%)' for base in 'ACGT'}
+        if not set(cols.values()).issubset(reader.fieldnames or []):return None
+        for row in reader:
+            try:
+                int(row['Position'])
+                base=row['Consensus Base'].strip().upper()
+                float(row['Consensus (%)'])
+                if base not in 'ACGTN' or len(base)!=1:continue
+                profiles.append({b:float(row[col]) for b,col in cols.items()})
+            except (ValueError,KeyError,TypeError):continue
+    return profiles
+
+
+def neighbor_minor_allele_evidence(aligner, reference, consensus, alleles, neighbor_reference):
+    """Test if an adjacent construct's distinctive bases occur as minor alleles.
+
+    Returns (informative sites, supporting sites, median percentage), or None.
+    All sequence coordinates are aligned; no offset assumptions are made.
+    """
+    if not alleles or len(alleles)!=len(consensus):return None
+    pairer=PairwiseAligner(mode='global')
+    pairer.match_score=ALIGN_MATCH;pairer.mismatch_score=ALIGN_MISMATCH
+    pairer.open_gap_score=ALIGN_GAP_OPEN;pairer.extend_gap_score=ALIGN_GAP_EXTEND
+    differences={}
+    aligned=pairer.align(reference,neighbor_reference)[0].indices
+    for i,j in zip(*aligned):
+        if i>=0 and j>=0 and reference[int(i)]!=neighbor_reference[int(j)]:
+            differences[int(i)]=neighbor_reference[int(j)]
+    if len(differences)<NEIGHBOR_MIN_INFORMATIVE_SITES:return None
+    n=len(consensus);subject=consensus+consensus[:min(n,len(reference)+30)]
+    variants=[('+',reference),('-',str(Seq(reference).reverse_complement()))]
+    best=None
+    for strand,query in variants:
+        alignment=aligner.align(subject,query)[0]
+        pairs=[(int(s),int(q)) for s,q in zip(*alignment.indices) if s>=0 and q>=0]
+        if len({q for _,q in pairs})<len(reference)*0.95:continue
+        matches=sum(subject[s]==query[q] for s,q in pairs)
+        score=matches/max(1,len(pairs))
+        if best is None or score>best[0]:best=(score,strand,pairs)
+    if best is None:return None
+    _,strand,pairs=best
+    comp=str.maketrans('ACGT','TGCA')
+    observed=[]
+    for s,q in pairs:
+        idx=q if strand=='+' else len(reference)-1-q
+        if idx not in differences:continue
+        target=differences[idx] if strand=='+' else differences[idx].translate(comp)
+        principal=reference[idx] if strand=='+' else reference[idx].translate(comp)
+        profile=alleles[s%n]
+        if profile.get(principal,0)<50:continue
+        observed.append(profile.get(target,0.0))
+    if len(observed)<NEIGHBOR_MIN_INFORMATIVE_SITES:return None
+    support=sum(x>=NEIGHBOR_MINOR_ALLELE_THRESHOLD for x in observed)
+    median=statistics.median(observed)
+    if median<NEIGHBOR_MINOR_ALLELE_THRESHOLD or support/len(observed)<NEIGHBOR_MIN_SUPPORTING_FRACTION:
+        return None
+    return len(observed),support,round(median,2)
 
 
 def make_aligner():
@@ -291,10 +611,10 @@ def find_sample_file(folder,sample_number,sample_name,extension):
     files=list(folder.rglob('*'+extension))
     # Sequencing provider often prefixes zero-padded sample number, then identifier.
     starts=[p for p in files if re.match(rf'^0*{sample_number}(?!\d)',p.stem,re.I)]
-    named=[p for p in starts if sample_name.lower() in p.stem.lower()]
+    named=[p for p in starts if re.search(rf'(?<![A-Za-z0-9]){re.escape(sample_name)}(?![A-Za-z0-9])',p.stem,re.I)]
     # Never assign another colony's file just because its plate-local number matches.
     # Number-only filenames are acceptable only if truly unlabelled.
-    other_named=[p for p in starts if re.search(r'[A-H](?:1[0-2]|[1-9])C\d+',p.stem,re.I)]
+    other_named=[p for p in starts if re.search(r'[A-H](?:1[0-2]|[1-9])C\d+(?:C\d+)?|unknown',p.stem,re.I)]
     candidates=named or ([] if other_named else starts)
     if len(candidates)==1:return candidates[0]
     if len(candidates)>1:raise ValueError(f'Ambiguous {extension} for {sample_number} {sample_name}: {candidates}')
@@ -313,19 +633,6 @@ def plate_id_from_folder(data_dir):
     return match.group(1)
 
 
-def select_chain(data_dir, chain_map):
-    plate_id = plate_id_from_folder(data_dir)
-    if plate_id not in chain_map:
-        raise ValueError(
-            f'Unknown sequencing plate ID {plate_id!r} ({data_dir.name}). '
-            'Add it to PLATE_CHAIN_MAP at the top of the script or pass '
-            f'--plate-chain {plate_id}=TCRa (or =TCRb). '
-            'No chain was inferred because that could produce incorrect classifications.'
-        )
-    chain = chain_map[plate_id]
-    if chain not in ('TCRa', 'TCRb'):
-        raise ValueError(f'Invalid chain {chain!r} for plate ID {plate_id}')
-    return plate_id, chain
 
 
 def load_sequencing_summary(data_dir, plate_id):
@@ -352,167 +659,6 @@ def load_sequencing_summary(data_dir, plate_id):
     return result
 
 
-def process_folder(data_dir,eblocks,layouts,chain_map):
-    plate_id, chain = select_chain(data_dir, chain_map)
-    layouts = [sample for sample in layouts if sample['plate'] == chain]
-    eblocks = {well: info for well, info in eblocks.items()
-               if ('TCRa' if well[0] in 'ABCD' else 'TCRb') == chain}
-    print(f'  Plate {plate_id} -> {chain}: {len(layouts)} colony samples, '
-          f'{len(eblocks)} expected inserts', flush=True)
-    per_folder=locate_folder(data_dir,'PER_BASE_DATA')
-    fasta_folder=locate_folder(data_dir,'FASTA_FILES')
-    output_dir=data_dir/'results';output_dir.mkdir(exist_ok=True)
-    sequencing_summary=load_sequencing_summary(data_dir,plate_id)
-    aligner=make_aligner()
-    colony_results=[]
-    for ix,sample in enumerate(layouts,1):
-        row={k:v for k,v in sample.items() if k!='expected_seq'}
-        row['data_folder']=data_dir.name
-        manifest_entry = sequencing_summary.get(sample['sample_number']) if sequencing_summary is not None else None
-        if sequencing_summary is not None:
-            if manifest_entry is None:
-                row['sequencing_status']='not in summary'
-                row['status']='missing sequencing summary entry'
-                row['reason']='Sample is in layout but absent from provider summary; review mapping/submission'
-                colony_results.append(row)
-                continue
-            if manifest_entry['name'] != sample['sample_name']:
-                row['sequencing_status']=manifest_entry['status']
-                row['sequencing_size']=manifest_entry['size']
-                row['status']='sequencing summary mismatch'
-                row['reason']=f"Summary sample name {manifest_entry['name']} differs from layout {sample['sample_name']}"
-                colony_results.append(row)
-                continue
-            row['sequencing_status']=manifest_entry['status']
-            row['sequencing_size']=manifest_entry['size']
-            if manifest_entry['status'].casefold() == 'fail':
-                row['status']='sequencing failed'
-                row['reason']='Provider reported Fail; resequence this colony if retained'
-                colony_results.append(row)
-                continue
-            if manifest_entry['status'].casefold() != 'success':
-                row['status']='unknown sequencing status'
-                row['reason']=f"Unrecognized provider status: {manifest_entry['status']}"
-                colony_results.append(row)
-                continue
-        else:
-            row['sequencing_status']='summary unavailable'
-        fasta=find_sample_file(fasta_folder,sample['sample_number'],sample['sample_name'],'.fasta')
-        if fasta is None:fasta=find_sample_file(fasta_folder,sample['sample_number'],sample['sample_name'],'.fa')
-        basefile=find_sample_file(per_folder,sample['sample_number'],sample['sample_name'],'.csv')
-        row['fasta_file']=str(fasta.relative_to(data_dir)) if fasta else ''
-        row['per_base_file']=str(basefile.relative_to(data_dir)) if basefile else ''
-        row['expected_length_bp']=len(sample['expected_seq'])
-        if not fasta or not basefile:
-            row['status']='missing data';row['reason']='Missing '+('FASTA ' if not fasta else '')+('per-base CSV' if not basefile else '')
-            colony_results.append(row);continue
-        try:
-            fasta_seq=get_seq(fasta)
-            consensus,positions,percentages=get_bases(basefile)
-            # Locate purity interval using per-base consensus data, never by assuming plasmid offset.
-            approved=classify_reference_match(sample['idt_well'],sample['expected_seq'],fasta_seq,aligner)
-            accepted=approved['sequence'] if approved else None
-            comparison_reference=accepted or sample['expected_seq']
-            row['allowed_junction_variant']=bool(approved and approved['allowed_junction_variant'])
-            row['synonymous_mismatches']=approved['synonymous_mismatches'] if approved else 0
-            row['synonymous_changes']=approved['synonymous_changes'] if approved else ''
-            base_alignment=evaluate(aligner,comparison_reference,consensus)
-            fasta_alignment=evaluate(aligner,comparison_reference,fasta_seq)
-            indices=base_alignment['query_indices']
-            chosen=[percentages[j] for j in indices if j<len(percentages)]
-            if not chosen:raise ValueError('Could not locate candidate insert in per-base data')
-            row.update({k:v for k,v in fasta_alignment.items() if k not in ('query_indices','region_start_1based','region_end_1based')})
-            row.update(median_consensus_pct=round(statistics.median(chosen),4),
-                mean_consensus_pct=round(statistics.mean(chosen),4),
-                minimum_consensus_pct=min(chosen),bases_below_98pct=sum(x<98 for x in chosen),
-                bases_below_90pct=sum(x<90 for x in chosen),
-                region_start_1based=min(positions[j] for j in indices),
-                region_end_1based=max(positions[j] for j in indices))
-            complete=fasta_alignment['coverage_pct'] >= MIN_EXPECTED_COVERAGE - 1e-7
-            matched=bool(approved) and complete and fasta_alignment['identity_pct'] >= REQUIRED_IDENTITY_PERCENT - 1e-7
-            # Purity threshold cannot be applied to a short/truncated alignment.
-            located=base_alignment['coverage_pct'] >= MIN_EXPECTED_COVERAGE - 1e-7
-            pure=row['median_consensus_pct']>PURE_MEDIAN_THRESHOLD
-            usable=row['median_consensus_pct']>USABLE_MEDIAN_THRESHOLD
-            if matched and located and pure:
-                row['status']='verified good and pure';row['reason']='Full-length accepted insert; synonymous substitutions: '+str(row['synonymous_changes'])
-            elif matched and located and usable:
-                row['status']='good but need to purify';row['reason']='Full-length accepted insert; synonymous substitutions: '+str(row['synonymous_changes'])
-            else:
-                row['status']='inadequate'
-                row['reason']='; '.join(x for x in [
-                    'Incomplete FASTA alignment' if not complete else '',
-                    'FASTA insert does not exactly match expected' if not matched else '',
-                    'Incomplete per-base insert alignment' if not located else '',
-                    'Median consensus at/below usable cutoff' if not usable else ''] if x)
-            if not matched:
-                # Report definite alternative insert matches without thousands of costly alignments.
-                # A 100% full-length exact match to another eBlock strongly suggests a mix-up.
-                other_matches=[]
-                for well,(name,seq) in eblocks.items():
-                    if well==sample['idt_well']:continue
-                    if matching_reference(well,seq,fasta_seq):
-                        other_matches.append(name)
-                if other_matches:
-                    row['best_other_insert']='; '.join(other_matches)
-                    row['best_other_identity_pct']=100.0
-                    row['best_other_coverage_pct']=100.0
-
-        except Exception as exc:
-            row['status']='analysis error';row['reason']=f'{type(exc).__name__}: {exc}'
-        colony_results.append(row)
-        if ix%25==0:print(f'  analyzed {ix}/{len(layouts)} colonies',flush=True)
-    by_well=defaultdict(list)
-    for r in colony_results:by_well[r['idt_well']].append(r)
-    insert_results=[]
-    priority={'verified good and pure':2,'good but need to purify':1}
-    for well,(name,seq) in eblocks.items():
-        samples=by_well.get(well,[])
-        good=[r for r in samples if r['status'] in priority]
-        good.sort(key=lambda r:(priority[r['status']],r.get('median_consensus_pct') or 0,r.get('sample_number') or 0),reverse=True)
-        preferred=good[0] if good else None
-        if preferred:status=preferred['status']
-        elif not samples:status='need to retransform - no sequences'
-        elif any(r['status'] in ('missing data','analysis error','missing sequencing summary entry',
-                                 'sequencing summary mismatch','unknown sequencing status') for r in samples):
-            status='incomplete sequencing data - review manually'
-        elif any(r['status']=='sequencing failed' for r in samples):
-            status='need to resequence - failed colonies'
-        elif all(r['status']=='missing data' for r in samples):
-            status='incomplete sequencing data - review manually'
-        else:status='need to retransform - sequences all inadequate'
-        row=dict(data_folder=data_dir.name,chain='TCRa' if well[0] in 'ABCD' else 'TCRb',
-            idt_well=well,assembly_well=next((k for k,v in RELOCATIONS.items() if v==well),well),
-            insert_name=name,status=status,preferred_sample=preferred['sample_name'] if preferred else '',
-            preferred_colony=preferred['colony'] if preferred else '',
-            preferred_median_consensus_pct=preferred.get('median_consensus_pct','') if preferred else '',
-            preferred_identity_pct=preferred.get('identity_pct','') if preferred else '',
-            colonies_on_layout=len(samples),
-            colonies_with_files=sum(bool(r.get('fasta_file')) and bool(r.get('per_base_file')) for r in samples),
-            verified_colonies='; '.join(r['sample_name'] for r in samples if r['status']=='verified good and pure'),
-            purify_colonies='; '.join(r['sample_name'] for r in samples if r['status']=='good but need to purify'),
-            other_or_failed_colonies='; '.join(r['sample_name'] for r in samples if r['status'] not in priority),
-            sequencing_failed_colonies='; '.join(r['sample_name'] for r in samples if r['status']=='sequencing failed'),
-            notes='; '.join(r['sample_name']+': '+r.get('reason','') for r in samples if r['status'] in ('missing data','analysis error','sequencing failed','missing sequencing summary entry','sequencing summary mismatch','unknown sequencing status')))
-        insert_results.append(row)
-    output_csv(output_dir/'colony_results.csv',COLONY_FIELDS,colony_results)
-    output_csv(output_dir/'insert_summary.csv',INSERT_FIELDS,insert_results)
-    output_csv(output_dir/'verified_good_and_pure.csv',INSERT_FIELDS,
-               [r for r in insert_results if r['status']=='verified good and pure'])
-    output_csv(output_dir/'action_required.csv',INSERT_FIELDS,
-               [r for r in insert_results if r['status']!='verified good and pure'])
-    counts=defaultdict(int)
-    for row in insert_results:counts[row['status']]+=1
-    with (output_dir/'summary.txt').open('w',encoding='utf-8') as f:
-        f.write(f'Dataset: {data_dir.name}\nPlate ID: {plate_id}\nChain: {chain}\nColonies on layout: {len(layouts)}\n'
-                f'Intended inserts: {len(eblocks)}\n'
-                f'Sequencing summary: {plate_id}_summary.csv ({"loaded" if sequencing_summary is not None else "not found"})\n'
-                f'Provider sequencing failures: {sum(r["status"] == "sequencing failed" for r in colony_results)}\n'
-                f'Pure > {PURE_MEDIAN_THRESHOLD}%, usable > {USABLE_MEDIAN_THRESHOLD}%, '
-                f'identity >= {REQUIRED_IDENTITY_PERCENT}%, coverage >= {MIN_EXPECTED_COVERAGE}%\n\n')
-        for status,n in sorted(counts.items()):f.write(f'{status}: {n}\n')
-    print(f'  Finished {data_dir.name}: '+', '.join(f'{k}: {n}' for k,n in counts.items()))
-    return output_dir
 
 
 def main():
@@ -521,24 +667,60 @@ def main():
     parser.add_argument('--root',type=Path,default=Path(__file__).resolve().parent,
                         help='Working directory containing layouts/ and DATE_PLATEID/ folders')
     parser.add_argument('--data-folder',action='append',help='Optional folder name, can repeat')
-    parser.add_argument('--plate-chain', action='append', default=[], metavar='PLATEID=CHAIN',
-                        help='Map an additional/overridden sequencing plate ID to TCRa or TCRb; repeatable')
+    parser.add_argument('--layout',type=Path,
+                        help='Optional five-tab XLSX override for one dataset; default: layouts/PLATEID_layouts.xlsx')
     a=parser.parse_args();root=a.root.resolve()
-    chain_map = dict(PLATE_CHAIN_MAP)
-    for item in a.plate_chain:
-        if '=' not in item:
-            parser.error('--plate-chain must be PLATEID=TCRa or PLATEID=TCRb')
-        plate_id, chain = (part.strip() for part in item.split('=', 1))
-        if not plate_id or chain not in ('TCRa', 'TCRb'):
-            parser.error(f'Invalid --plate-chain {item!r}; expected PLATEID=TCRa or PLATEID=TCRb')
-        chain_map[plate_id] = chain
-    eblocks,layouts=build_layouts(root/'layouts')
+    master=(load_eblocks(root/'layouts') if (root/'layouts'/'IDT-eBlocks_v4.xlsx').is_file() else None)
     folders=[root/f for f in a.data_folder] if a.data_folder else sorted(
         p for p in root.iterdir() if p.is_dir() and re.fullmatch(r'\d{8}_[A-Za-z0-9_-]+',p.name))
     if not folders:parser.error('No DATE_PLATEID data folders found under '+str(root))
+    if a.layout and len(folders)!=1:parser.error('--layout requires exactly one --data-folder')
+    report_bundles=[]
+    pair_refs=None
     for folder in folders:
         print('Processing '+str(folder),flush=True)
-        write_actionable_reports(folder, eblocks, layouts, chain_map, diagnostics=a.diagnostics)
+        plate_id=plate_id_from_folder(folder)
+        layout_path=a.layout or (root/'layouts'/f'{plate_id}_layouts.xlsx')
+        if not layout_path.is_file():
+            raise FileNotFoundError(f'Missing sequencing layout {layout_path}. '
+                                    'Every plate needs layouts/PLATEID_layouts.xlsx')
+        plate_maps=read_run_workbook(layout_path)
+        eblocks=references_from_run_workbook(plate_maps['IDT-eBlocks'],master)
+        these_pairs=validate_pair_references(eblocks)
+        if pair_refs is None:pair_refs=these_pairs
+        elif set(pair_refs)!=set(these_pairs):
+            raise ValueError(f'{layout_path}: pair reference set differs between runs')
+        mixed=samples_from_sequencing_map(plate_maps['Sequencing Plate'],eblocks)
+        miniprep_map=stock_locator(plate_maps['Miniprep Plate'])
+        unknown=[s for s in mixed if s.get('untraced')]
+        summary=load_sequencing_summary(folder,plate_id)
+        fasta=locate_folder(folder,'FASTA_FILES')
+        per=locate_folder(folder,'PER_BASE_DATA')
+        aligner=make_aligner();identified=[]
+        for sample in unknown:
+            rec=summary.get(sample['sample_number']) if summary else None
+            if rec and rec['status'].lower()=='fail':
+                finding=dict(sample_number=sample['sample_number'],
+                             sequencing_well=sample['sequencing_well'],
+                             sample_name='UNKNOWN',identification='sequencing failed',
+                             identified_idt_well='',identified_insert='',chain='',
+                             mean_consensus_pct='',plasmid_integrity='',exact_matches='',
+                             closest_matches='',notes='Provider Fail treated as plasmid absent')
+                attached=None
+            else:
+                finding,attached=identify_unknown(folder,sample,eblocks,fasta,per,aligner)
+            identified.append(finding)
+            if attached:mixed.append(attached)
+            print(f'  Unknown {sample["sequencing_well"]}: {finding["identification"]} '
+                  f'{finding["identified_idt_well"]}',flush=True)
+        output=folder/'results';output.mkdir(exist_ok=True)
+        known=[s for s in mixed if s['chain'] in ('TCRa','TCRb')]
+        report_bundles.append(write_actionable_reports(
+            folder,eblocks,known,diagnostics=a.diagnostics,
+            plate_samples=[s for s in mixed if not (s.get('untraced') and s['chain']!='unknown')],
+            miniprep_mapping=miniprep_map,unknown_findings=identified,
+            plate_maps=plate_maps))
+    finalize_recovery_reports(report_bundles,pair_refs or {})
 
 
 
@@ -548,20 +730,21 @@ def main():
 # alignments are only diagnostic and never qualify a colony as ready.
 ACTION_FIELDS = ['chain','idt_well','assembly_well','insert_name','action',
                  'selected_sample','sequencing_well','origin_assembly_well',
-                 'median_consensus_pct','identity_pct','coverage_pct',
+                 'mean_consensus_pct','identity_pct','coverage_pct',
                  'other_candidate_samples','synonymous_mismatches','synonymous_changes','reason']
 DETAIL_FIELDS = ['sample_number','sample_name','original_assembly_well','original_idt_well',
                  'sequencing_status','fasta_file','per_base_file','exact_reference_wells',
                  'exact_other_chain_wells','best_candidate_well','best_candidate_name',
                  'best_candidate_identity_pct','best_candidate_coverage_pct',
                  'best_candidate_mismatches','best_candidate_insertions_bp',
-                 'best_candidate_deletions_bp','median_consensus_pct',
-                 'per_base_coverage_pct','plasmid_integrity','integrity_flagged_windows','backbone_windows_evaluated','allowed_junction_variant','synonymous_mismatches','synonymous_changes','decision','notes']
+                 'best_candidate_deletions_bp','mean_consensus_pct',
+                 'per_base_coverage_pct','plasmid_integrity','integrity_flagged_windows','backbone_windows_evaluated','allowed_junction_variant','synonymous_mismatches','synonymous_changes','neighbor_allele_signals','decision','notes']
 
 def _exact_refs(seq, eblocks, aligner):
-    # K-mer shortlist avoids an expensive all-versus-all whole-plasmid alignment.
-    candidates=_rank_kmers(seq,eblocks)
-    return [well for well in candidates if matching_reference(well,eblocks[well][1],seq,aligner) is not None]
+    # Definitive identification checks ALL expected inserts, regardless of chain.
+    # The k-mer shortlist is reserved for approximate (non-accepted) diagnostics.
+    return [well for well,(_,ref) in eblocks.items()
+            if matching_reference(well,ref,seq,aligner) is not None]
 
 def _rank_kmers(subject, eblocks):
     k=DIAGNOSTIC_KMER_SIZE
@@ -582,7 +765,65 @@ def _consensus_for_reference(aligner, ref, consensus, percentages):
     a=evaluate(aligner,ref,consensus)
     if a['coverage_pct'] < MIN_EXPECTED_COVERAGE - 1e-7:return (None,a['coverage_pct'])
     vals=[percentages[i] for i in a['query_indices'] if i<len(percentages)]
-    return (round(statistics.median(vals),4) if vals else None,a['coverage_pct'])
+    return (round(statistics.mean(vals),4) if vals else None,a['coverage_pct'])
+
+
+def identify_unknown(data_dir, sample, eblocks, fasta_dir, per_dir, aligner):
+    """Only uniquely identified full-length accepted inserts may be assigned.
+
+    Similar but non-identical hits remain suggestions, never approved clones.
+    """
+    n=sample['sample_number'];name=sample['sample_name']
+    f=find_sample_file(fasta_dir,n,name,'.fasta') or find_sample_file(fasta_dir,n,name,'.fa')
+    b=find_sample_file(per_dir,n,name,'.csv')
+    result=dict(sample_number=n,sequencing_well=sample['sequencing_well'],
+        sample_name=name,identification='unresolved',identified_idt_well='',
+        identified_insert='',chain='',mean_consensus_pct='',
+        plasmid_integrity='',exact_matches='',closest_matches='',notes='')
+    if not f:
+        result.update(identification='missing FASTA',notes='No sequence available')
+        return result,None
+    try:
+        seq=get_seq(f)
+        exact=_exact_refs(seq,eblocks,aligner)
+        result['exact_matches']='; '.join(f'{well} ({eblocks[well][0]})' for well in exact)
+        if not exact:
+            top=[]
+            for well in _rank_kmers(seq,eblocks):
+                stats=evaluate(aligner,eblocks[well][1],seq)
+                top.append((stats['identity_pct'],stats['coverage_pct'],well))
+            top.sort(reverse=True)
+            result.update(identification='no accepted exact match',
+                          closest_matches='; '.join(f'{w}: {ident:.2f}% identity, {cov:.1f}% coverage'
+                                                    for ident,cov,w in top[:5]),
+                          notes='Do not use as identified; inspect nearest matches')
+            return result,None
+        if len(exact)>1:
+            result.update(identification='ambiguous exact match',
+                          notes='Multiple expected eBlocks are sequence-indistinguishable; origin cannot be inferred')
+            return result,None
+        well=exact[0];accepted=classify_reference_match(well,eblocks[well][1],seq,aligner)
+        result.update(identification='unique accepted insert',identified_idt_well=well,
+                      identified_insert=eblocks[well][0],chain='TCRa' if well[0] in 'ABCD' else 'TCRb')
+        if not b:
+            result.update(identification='identified, missing per-base data',notes='Purity cannot be established')
+            return result,None
+        consensus,positions,pct=get_bases(b)
+        mean,coverage=_consensus_for_reference(aligner,accepted['sequence'],consensus,pct)
+        integrity,flagged,_=assess_backbone_integrity(aligner,accepted['sequence'],consensus,positions,pct)
+        result.update(mean_consensus_pct=mean if mean is not None else '',
+                      plasmid_integrity=integrity,notes=flagged)
+        if mean is None:
+            result['identification']='identified, incomplete per-base coverage'
+            return result,None
+        # No provenance is assigned to an UNKNOWN, even for a unique match.
+        attached=dict(sample,chain=result['chain'],idt_well=well,
+                      insert_name=eblocks[well][0],expected_seq=eblocks[well][1],
+                      assembly_well='',untraced=True)
+        return result,attached
+    except Exception as exc:
+        result.update(identification='analysis error',notes=f'{type(exc).__name__}: {exc}')
+        return result,None
 
 def assess_backbone_integrity(aligner, insert_reference, consensus, positions, percentages):
     """500-base windows entirely outside insert, in per-base positional order.
@@ -622,174 +863,128 @@ def assess_backbone_integrity(aligner, insert_reference, consensus, positions, p
     return ('follow up' if flagged else 'intact'),details,windows
 
 
-def read_miniprep_mapping(layout_dir, chain, samples):
-    """Physical colony -> miniprep plate coordinate; fail visibly on layout mismatch."""
-    path=layout_dir/'Miniprep sequencing.xlsx'
-    if not path.exists(): return {}, 'Miniprep layout workbook is missing.'
-    sheets=list(xlsx_rows(path))
-    sheet_num=2 if chain=='TCRa' else 3
-    if len(sheets)<=sheet_num:return {}, f'{chain} miniprep worksheet is missing.'
-    matrix=sheets[sheet_num]
-    mapping={}
-    for row_idx,row in enumerate(matrix[1:9]):
-        for col_idx,raw in enumerate(row[1:13]):
-            colony=str(raw).strip().upper()
-            if not re.fullmatch(r'[A-H](?:1[0-2]|[1-9])C\d+',colony):continue
-            if colony in mapping: return {}, f'Duplicate colony in {chain} miniprep sheet: {colony}.'
-            mapping[colony]='ABCDEFGH'[row_idx]+str(col_idx+1)
-    expected={s['sample_name'] for s in samples}
-    missing=expected-set(mapping)
-    if missing:return {}, f'Miniprep worksheet missing {len(missing)} colonies: {", ".join(sorted(missing)[:6])}. Fix the layout worksheet.'
-    return mapping,None
+def assess_plate_patterns(rows, samples, miniprep_mapping=None):
+    """Assess spatial errors on the *sequencing* plate, not on IDT wells.
+
+    An identity is eligible only when the observed full-length insert is
+    accepted and mean insert consensus is at or above the purification threshold.
+    Consensus purity alone cannot identify the source of a contaminant.
+    """
+    named={s['sample_number']:s for s in samples if not s.get('untraced')}
+    accepted={'ready','wrong_well_ready','purify','wrong_well_purify'}
+    observed={r['sample_number']:r for r in rows
+              if r.get('decision') in accepted and r.get('best_candidate_well')
+              and float(r.get('mean_consensus_pct') or 0)>=USABLE_MEAN_THRESHOLD}
+
+    def neighbor(n, dr, dc):
+        row,col=divmod(n-1,12)
+        row+=dr;col+=dc
+        return row*12+col+1 if 0<=row<8 and 0<=col<12 else None
+
+    direction={'left':(0,-1),'right':(0,1),'up':(-1,0),'down':(1,0)}
+    shifts=[]
+    for label,(dr,dc) in direction.items():
+        for group,positions in [('whole plate',set(observed))]+[
+            (f'row {letter}',{n for n in observed if (n-1)//12==idx})
+            for idx,letter in enumerate('ABCDEFGH')]:
+            evaluated=[];matching=[]
+            for n in sorted(positions):
+                adjacent=neighbor(n,dr,dc)
+                if adjacent not in named:continue
+                expected_here=named.get(n,{}).get('idt_well')
+                expected_adjacent=named[adjacent]['idt_well']
+                # Repeats of the same intended insert do not establish a shift.
+                if expected_adjacent==expected_here:continue
+                evaluated.append(n)
+                if observed[n]['best_candidate_well']==expected_adjacent:
+                    matching.append(n)
+            minimum=4 if group=='whole plate' else 3
+            if (len(matching)>=minimum and len(evaluated)>=minimum
+                    and len(matching)/len(evaluated)>=0.65):
+                shifts.append(dict(direction=label,scope=group,
+                                   matching=len(matching),evaluated=len(evaluated),
+                                   wells=matching))
+    shifts.sort(key=lambda x:(x['matching']/x['evaluated'],x['matching']),reverse=True)
+
+    def label(n):return 'ABCDEFGH'[(n-1)//12]+str((n-1)%12+1)
+
+    sources=defaultdict(set)
+    for n,s in named.items():sources[s['idt_well']].add(n)
+    adjacent_identity=[]
+    wrong=[r for r in observed.values() if r['best_candidate_well']!=r['original_idt_well']]
+    sample_notes={}
+    for r in wrong:
+        n=r['sample_number'];well=r['best_candidate_well']
+        near=[source for source in sources[well]
+              if source in {neighbor(n,*d) for d in direction.values()}]
+        if near:
+            neighbor_wells=', '.join(label(x) for x in sorted(near))
+            adjacent_identity.append((n,well,neighbor_wells))
+            sample_notes[n]=f'Unexpected insert {well} assigned to adjacent sequencing well(s) {neighbor_wells}; possible sequencing transfer or layout error.'
+
+    def well_number(well):
+        return 'ABCDEFGH'.index(well[0])*12+int(well[1:])
+
+    mini_adjacent=None;mini_mixed_pairs=None
+    mini_unmapped=0
+    if miniprep_mapping:
+        mini_unmapped=sum(r['sample_name'] not in miniprep_mapping for r in rows
+                          if r['sample_name']!='UNKNOWN')
+        mini_positions={r['sample_number']:well_number(miniprep_mapping[r['sample_name']])
+                        for r in rows if r['sample_name'] in miniprep_mapping}
+        mini_source_wells=defaultdict(set)
+        for n,s in named.items():
+            if n in mini_positions:mini_source_wells[s['idt_well']].add(mini_positions[n])
+        mini_adjacent=[]
+        for r in wrong:
+            n=r['sample_number'];here=mini_positions.get(n)
+            if here is None:continue
+            neighbors={neighbor(here,*d) for d in direction.values()}
+            nearby=sorted(mini_source_wells[r['best_candidate_well']] & neighbors)
+            if nearby:
+                sources_string=', '.join(label(p) for p in nearby)
+                mini_adjacent.append((n,r['best_candidate_well'],sources_string))
+                sample_notes[n]=(sample_notes.get(n,'')+' ' if n in sample_notes else '')+(
+                    f'Miniprep {label(here)} contains unexpected insert {r["best_candidate_well"]} '
+                    f'assigned to adjacent miniprep well(s) {sources_string}; possible local culture carryover.')
+
+    mixed={n for n,r in observed.items()
+           if float(r.get('mean_consensus_pct') or 0)<=PURE_MEAN_THRESHOLD}
+    # Include very mixed, non-accepted reads when their purity was estimable.
+    mixed.update(r['sample_number'] for r in rows
+                 if r.get('mean_consensus_pct') not in (None,'')
+                 and float(r['mean_consensus_pct'])<=PURE_MEAN_THRESHOLD)
+    mixed_pairs=sorted((n,k) for n in mixed for k in
+                       (neighbor(n,0,1),neighbor(n,1,0)) if k in mixed)
+    if miniprep_mapping:
+        mini_mixed={mini_positions[n] for n in mixed if n in mini_positions}
+        mini_mixed_pairs=sorted((n,k) for n in mini_mixed for k in
+                                (neighbor(n,0,1),neighbor(n,1,0)) if k in mini_mixed)
+    allele_signals=[(r['sample_number'],r['neighbor_allele_signals']) for r in rows
+                    if r.get('neighbor_allele_signals')]
+    allele_profiles_count=sum(bool(r.get('allele_profile_available')) for r in rows)
+    for n,details in allele_signals:
+        sample_notes[n]=(sample_notes.get(n,'')+' ' if n in sample_notes else '')+(
+            'Minor alleles match an adjacent sequencing sample: '+details+'.')
+    return dict(shifts=shifts,adjacent_identity=adjacent_identity,
+                wrong_count=len(wrong),mixed_count=len(mixed),
+                mixed_pairs=mixed_pairs,miniprep_adjacent_identity=mini_adjacent,
+                miniprep_mixed_pairs=mini_mixed_pairs,
+                miniprep_unmapped=mini_unmapped,notes=sample_notes,
+                neighbor_allele_signals=allele_signals,
+                allele_profiles_count=allele_profiles_count,
+                eligible_count=len(observed),label=label)
 
 
-def write_html_report(outpath, chain, plate_id, data_name, concise, samples, rows, miniprep_mapping=None, miniprep_warning=None):
-    """One printable offline report: action matrix plus sequencing plate locator."""
-    from html import escape as h
-    from collections import Counter
-    groups = ['USE','USE - WRONG WELL','PURIFY','PURIFY - WRONG WELL',
-              'SCREEN MORE COLONIES','RETRANSFORM GIBSON','CHECK FILES']
-    labels = {
-       'USE': 'Ready to use', 'USE - WRONG WELL':'Correct insert found in an unexpected colony',
-       'PURIFY':'Purify and screen', 'PURIFY - WRONG WELL':'Correct insert found in an unexpected colony — purify',
-       'SCREEN MORE COLONIES':'Screen more colonies',
-       'RETRANSFORM GIBSON':'Retransform Gibson', 'CHECK FILES':'Check sequencing inputs'
-    }
-    instructions = {
-       'USE':'Pick the indicated colony from its patch plate, confirm patch identity, and expand for maxiprep.',
-       'USE - WRONG WELL':'This colony contains the correct insert but was assigned to a different construct. Retrieve it using its original colony identifier on the patch plate, then confirm its identity by sequencing an independently recovered isolate before expansion.',
-       'PURIFY':'Re-isolate a single clone from the indicated sample and verify by sequencing.',
-       'PURIFY - WRONG WELL':'The correct insert was found in a colony assigned to another construct, but its sequence purity is insufficient. Locate it by its original colony identifier, isolate a single clone, and confirm by sequencing before proceeding.',
-       'SCREEN MORE COLONIES':'Screen additional colonies from this transformation; if none remain, retransform the Gibson assembly.',
-       'RETRANSFORM GIBSON':'Retransform the existing Gibson assembly and pick new colonies.',
-       'CHECK FILES':'Correct missing, mismatched or unreadable sequencing files, then rerun.'
-    }
-    cssclasses = {'USE':'use','USE - WRONG WELL':'wrong','PURIFY':'purify',
-                  'PURIFY - WRONG WELL':'wrong','SCREEN MORE COLONIES':'screen',
-                  'RETRANSFORM GIBSON':'redo','CHECK FILES':'check'}
-    counts=Counter(r['ACTION'] for r in concise)
-    use_n=sum(counts[x] for x in ('USE','USE - WRONG WELL'))
-    pur_n=sum(counts[x] for x in ('PURIFY','PURIFY - WRONG WELL'))
-    work_n=len(concise)-use_n-pur_n
-    src_by_num={r['sample_number']:r for r in rows}
-    selected={int(r['SEQ_SAMPLE_NUMBER']):r for r in concise if str(r['SEQ_SAMPLE_NUMBER']).strip()}
-    def fmt(v):
-        if v is None or str(v).lower() in ('nan','none'):return '—'
-        return h(str(v)) if str(v) else '—'
-    def idt(r):return f'<strong>{fmt(r["IDT_WELL"])}</strong><small>{fmt(r["INSERT"])}</small>'
-    action_sections=[]
-    for act in groups:
-        group=[r for r in concise if r['ACTION']==act]
-        if not group:continue
-        lines=[]
-        for r in group:
-            chosen=r['PICK_COLONY']
-            detail=[]
-            if chosen:
-                detail.append(f'<b>{fmt(chosen)}</b>')
-                if r['SEQ_SAMPLE_NUMBER']:
-                    idx=int(r['SEQ_SAMPLE_NUMBER'])-1
-                    detail.append(f'sequencing plate {"ABCDEFGH"[idx//12]}{idx%12+1}')
-                if r['MEDIAN_CONSENSUS_%']!='':detail.append(f'{fmt(r["MEDIAN_CONSENSUS_%"])}% insert consensus')
-                if r['SYNONYMOUS_MUTATIONS']: detail.append(f'silent changes: {fmt(r["SYNONYMOUS_MUTATIONS"])}')
-            else:
-                detail.append('No accepted colony')
-            alternatives=[]
-            if r['ALL_GOOD_COLONIES']:
-                alternatives.append(f'Usable: {fmt(r["ALL_GOOD_COLONIES"])}')
-            if r['ALL_PURIFY_COLONIES']:
-                alternatives.append(f'Purification candidates: {fmt(r["ALL_PURIFY_COLONIES"])}')
-            caveat=''
-            if chosen and r['PLASMID_INTEGRITY'] != 'intact':
-                info = r['INTEGRITY_FLAGGED_WINDOWS'] or 'QC not assessed'
-                caveat=f'<div class="warning">Backbone QC follow-up before proceeding: {fmt(info)}</div>'
-            if 'WRONG WELL' in act:
-                origin=r['ACTUAL_ORIGIN_WELL']
-                caveat += f'<div class="warning">Recorded original source: {fmt(origin)}. Verify patch provenance.</div>'
-            lines.append('<tr><td>'+idt(r)+'</td><td>'+ ' · '.join(detail)+ (f'<div class="minor">{" | ".join(alternatives)}</div>' if alternatives else '')+caveat+'</td></tr>')
-        action_sections.append(f'<section class="section"><h2><span class="dot {cssclasses[act]}"></span>{labels[act]} <span class="n">{len(group)}</span></h2><p class="instruction">{instructions[act]}</p><table><thead><tr><th>eBlock / original IDT well</th><th>Colony and decision details</th></tr></thead><tbody>{"".join(lines)}</tbody></table></section>')
-    def well_html(position, name, category, subtitle='', tooltip=''):
-        return (f'<div class="well {category}" title="{h(tooltip or name)}">'
-                f'<span class="well-pos">{h(position)}</span><strong>{h(name)}</strong>'
-                f'<small>{h(subtitle)}</small></div>')
 
-    def outcome(r):
-        if not r or r.get('decision')=='review':return 'check','Check data'
-        decision=r.get('decision','')
-        if decision=='failed': return 'failed','Seq failed'
-        if decision in ('wrong_well_ready','wrong_well_purify'):return 'wrong','Other insert'
-        if decision=='ready':return 'use','Correct, pure'
-        if decision=='purify':return 'purify','Purify'
-        return 'bad','Too mixed / wrong'
 
-    sequencing_map={}
-    for source in samples:
-        pos='ABCDEFGH'[(source['sample_number']-1)//12]+str((source['sample_number']-1)%12+1)
-        sequencing_map[pos]=source['sample_name']
-
-    def render_colony_plate(mapping):
-        output=[]
-        for i in range(96):
-            pos='ABCDEFGH'[i//12]+str(i%12+1)
-            colony=mapping.get(pos)
-            if colony is None:
-                output.append(well_html(pos,'','empty'))
-                continue
-            r=by_colony.get(colony)
-            cls,sub=outcome(r)
-            observed=r.get('best_candidate_well','') if r else ''
-            if cls=='wrong' and observed: sub='Insert '+str(observed)
-            title=f'{pos}: {colony}; {sub}; {r.get("notes", "") if r else "not sequenced"}'
-            output.append(well_html(pos,colony,cls,sub,title))
-        return ''.join(output)
-
-    by_colony={r['sample_name']:r for r in rows}
-    sequencing_plate=render_colony_plate(sequencing_map)
-    miniprep_plate=render_colony_plate({v:k for k,v in (miniprep_mapping or {}).items()}) if not miniprep_warning else ''
-    assembly_map={r['ASSEMBLY_WELL']:r for r in concise}
-    gibson_cells=[]
-    for i in range(96):
-        pos='ABCDEFGH'[i//12]+str(i%12+1)
-        r=assembly_map.get(pos)
-        if not r:
-            gibson_cells.append(well_html(pos,'','empty'))
-            continue
-        action=r['ACTION'];cls=cssclasses.get(action,'check')
-        pick=r.get('PICK_COLONY') or ''
-        short={'USE':'Use','USE - WRONG WELL':'Use (other colony)',
-               'PURIFY':'Purify','PURIFY - WRONG WELL':'Purify (other)',
-               'SCREEN MORE COLONIES':'Pick more','RETRANSFORM GIBSON':'Retransform',
-               'CHECK FILES':'Check files'}.get(action,action)
-        gibson_cells.append(well_html(pos,r['IDT_WELL'],cls,pick or short,
-                                      f'Assembly {pos}; eBlock {r["IDT_WELL"]}: {r["INSERT"]}; {action}; preferred colony {pick}'))
-    gibson_plate=''.join(gibson_cells)
-    headings=''.join(f'<span>{i}</span>' for i in range(1,13))
-    miniprep_content=(f'<div class="plate-grid">{miniprep_plate}</div>' if not miniprep_warning
-                      else '<p class="warning">'+h(miniprep_warning)+'</p>')
-    gallery=f'''<section class="plate-section"><h2>Plate maps</h2>
-    <p class="instruction">Switch between the physical plate layouts. Labels give the original colony identifier (or IDT well on the Gibson plate); hover over a well for more information.</p>
-    <div class="tabs" role="tablist" aria-label="Plate maps"><button type="button" class="active" onclick="showPlate('seq',this)">Sequencing</button><button type="button" onclick="showPlate('mini',this)">Miniprep</button><button type="button" onclick="showPlate('gib',this)">Gibson assembly</button></div>
-    <div id="plate-seq" class="plate-panel"><p class="instruction">Sequencing sample positions (packed by sample number).</p><div class="plate-scroll"><div class="plate-heading">{headings}</div><div class="plate-grid">{sequencing_plate}</div></div></div>
-    <div id="plate-mini" class="plate-panel" hidden><p class="instruction">Original miniprep positions from the workbook. These are NOT sequencing positions.</p><div class="plate-scroll"><div class="plate-heading">{headings}</div>{miniprep_content}</div></div>
-    <div id="plate-gib" class="plate-panel" hidden><p class="instruction">Assembly positions after the documented eBlock well relocations. Each well shows its original IDT well and best available colony or next action.</p><div class="plate-scroll"><div class="plate-heading">{headings}</div><div class="plate-grid">{gibson_plate}</div></div></div>
-    <div class="legend"><span><i class="dot use"></i>Correct, pure / ready</span><span><i class="dot wrong"></i>Correct insert in unexpected colony</span><span><i class="dot purify"></i>Correct, purify</span><span><i class="dot bad"></i>Mixed / incorrect</span><span><i class="dot failed"></i>Sequencing failed</span><span><i class="dot screen"></i>Screen more</span><span><i class="dot redo"></i>Retransform</span><span><i class="dot check"></i>Check input</span></div></section>'''
-    stat=f'''<div class="stats"><div><strong>{len(concise)}</strong><span>Intended inserts</span></div><div><strong>{use_n}</strong><span>Ready-to-use candidates</span></div><div><strong>{pur_n}</strong><span>Need purification</span></div><div><strong>{work_n}</strong><span>Need additional work</span></div></div>'''
-    html=f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{h(chain)} sequencing — action report</title>
-<style>
-:root{{--ink:#1e293b;--muted:#617084;--line:#dce3eb;--bg:#f6f8fb}}
-*{{box-sizing:border-box}}body{{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;color:var(--ink);background:var(--bg);margin:0;line-height:1.42}}main{{max-width:1180px;margin:auto;padding:30px 24px 80px}}header{{margin:0 0 24px}}h1{{font-size:30px;letter-spacing:-.03em;margin:0}}.meta{{color:var(--muted);margin:6px 0 0}}.stats{{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:23px 0 30px}}.stats>div{{background:white;border:1px solid var(--line);border-radius:10px;padding:16px}}.stats strong{{display:block;font-size:30px}}.stats span{{font-size:13px;color:var(--muted)}}.section,.plate-section{{background:white;border:1px solid var(--line);border-radius:12px;margin:18px 0;padding:20px 22px;break-inside:avoid}}h2{{font-size:19px;margin:0;display:flex;align-items:center;gap:10px}}.n{{font-size:13px;font-weight:600;background:#f0f3f7;border-radius:50px;padding:2px 9px}}.instruction{{margin:8px 0 15px;color:#4c5867;font-size:14px}}table{{border-collapse:collapse;width:100%;table-layout:fixed}}td,th{{text-align:left;padding:11px 10px;border-top:1px solid var(--line);vertical-align:top;font-size:14px;overflow-wrap:anywhere}}th{{color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase}}th:first-child,td:first-child{{width:35%}}td small{{display:block;color:var(--muted);font-size:12px;margin-top:2px}}.minor{{color:#526276;font-size:12px;margin-top:4px}}.warning{{color:#8c3c10;background:#fff3e8;border-left:3px solid #e8a04c;padding:6px 8px;margin-top:6px;font-size:12px}}.dot{{display:inline-block;width:11px;height:11px;border-radius:3px;flex-shrink:0}}.use{{background:#c7e8d3}}.wrong{{background:#ffd8a9}}.purify{{background:#f5e3a8}}.screen{{background:#d7e7fc}}.redo{{background:#e9ced3}}.check{{background:#eadff9}}.other{{background:#eff1f4}}.bad{{background:#d3d8e0}}.failed{{background:#697383;color:white}}.empty{{background:#f8fafc}}.plate-scroll{{overflow-x:auto;padding-bottom:5px}}.plate-grid{{display:grid;grid-template-columns:repeat(12,minmax(66px,1fr));gap:4px;min-width:830px}}.plate-heading{{display:grid;grid-template-columns:repeat(12,1fr);min-width:830px;gap:4px;text-align:center;margin-bottom:5px;color:var(--muted);font-size:12px;font-weight:600}}.well{{min-height:72px;border-radius:6px;border:1px solid #cdd5dd;padding:6px;text-align:center;position:relative}}.well-pos{{font-size:10px;display:block;color:#526276;text-align:left}}.well strong{{font-size:11px;display:block;margin-top:4px}}.well small{{font-size:10px;display:block;color:#526276}}.legend{{display:flex;flex-wrap:wrap;gap:14px;font-size:12px;margin:14px 0 0;color:#45556a}}.legend span{{display:flex;align-items:center;gap:5px}}.tabs{{display:flex;gap:7px;margin:15px 0 20px}}.tabs button{{font:inherit;background:#e8eef6;border:1px solid #ccd6e1;border-radius:8px;padding:9px 15px;cursor:pointer}}.tabs button.active{{background:#245783;color:white}}.plate-panel[hidden]{{display:none}}.footer{{font-size:12px;color:var(--muted);margin-top:20px}}@media(max-width:700px){{main{{padding:16px}}.stats{{grid-template-columns:repeat(2,1fr)}}.section{{padding:14px}}th:first-child,td:first-child{{width:40%}}}}@media print{{body{{background:white}}main{{max-width:none;padding:0}}.section,.plate-section,.stats>div{{border-color:#ccc}}.plate-section{{break-before:page}}.well,.dot{{print-color-adjust:exact;-webkit-print-color-adjust:exact}}}}
-</style></head><body><main><header><h1>{h(chain)} plasmid sequencing</h1><p class="meta">Plate {h(plate_id)} · {h(data_name)} · {len(samples)} sequencing samples · One decision per eBlock</p></header>{stat}
-<div class="section"><h2>Action plan</h2><p class="instruction">Use the preferred colony for each eBlock. An insert with a usable colony does not also require purification. Orange source discrepancies require identity confirmation. Backbone warnings override a ready-to-use designation until resolved.</p></div>
-{''.join(action_sections)}
-{gallery}
-<p class="footer">Sequence acceptance: full-length expected eBlock, approved synonymous changes and TCRb junction substitution; median consensus &gt;{PURE_MEDIAN_THRESHOLD}% for use or &gt;{USABLE_MEDIAN_THRESHOLD}% for purification. Backbone homogeneity screen: {BACKBONE_WINDOW_BP}-bp windows outside insert, median &ge;{BACKBONE_MIN_MEDIAN_CONSENSUS}%. “Intact” denotes a passing homogeneity screen, not independent structural validation. Provider Fail is treated as no plasmid.</p></main><script>function showPlate(id,button){{document.querySelectorAll('.plate-panel').forEach(x=>x.hidden=true);document.getElementById('plate-'+id).hidden=false;document.querySelectorAll('.tabs button').forEach(b=>b.classList.remove('active'));button.classList.add('active');}}</script></body></html>'''
-    outpath.write_text(html, encoding='utf-8')
-
-def write_actionable_reports(data_dir, all_eblocks, layouts, chain_map, diagnostics=False):
-    plate_id,chain=select_chain(data_dir,chain_map)
-    current={w:(name,ref) for w,(name,ref) in all_eblocks.items()
-             if ('TCRa' if w[0] in 'ABCD' else 'TCRb')==chain}
-    samples=sorted((x for x in layouts if x['plate']==chain),key=lambda x:x['sample_number'])
+def write_actionable_reports(data_dir, all_eblocks, layouts, diagnostics=False,
+                             plate_samples=None, miniprep_mapping=None, unknown_findings=None,plate_maps=None):
+    plate_id=plate_id_from_folder(data_dir)
+    current=all_eblocks
+    # One analysis of the physical plate, regardless of each sample's chain.
+    samples=sorted(layouts,key=lambda x:x['sample_number'])
+    by_sample_num={s['sample_number']:s for s in samples}
     outdir=data_dir/'results';outdir.mkdir(exist_ok=True)
     detaildir=outdir/'diagnostics'
     if diagnostics: detaildir.mkdir(exist_ok=True)
@@ -800,21 +995,24 @@ def write_actionable_reports(data_dir, all_eblocks, layouts, chain_map, diagnost
     rows=[]
     candidate_to_well=defaultdict(list)
     samples_by_expected=defaultdict(list)
-    print(f'  Analyzing {len(samples)} sequencing samples for {chain} ({plate_id})...', flush=True)
+    print(f'  Analyzing {len(samples)} sequencing samples ({plate_id}; both chains)...', flush=True)
     for progress_index, sm in enumerate(samples, 1):
         sn=sm['sample_name'];n=sm['sample_number'];expected=sm['idt_well']
         rec=summary.get(n) if summary else None
         result=dict(sample_number=n,sample_name=sn,original_assembly_well=sm['assembly_well'],
-                    original_idt_well=expected, sequencing_status=(rec or {}).get('status','unknown'),
+                    original_idt_well='' if sm.get('untraced') else expected,
+                    sequencing_status=(rec or {}).get('status','unknown'),
                     decision='review',notes='')
         if rec and rec['name']!=sn:
             result.update(decision='review',notes='Summary sample identifier disagrees with layout')
-            rows.append(result);samples_by_expected[expected].append(result)
+            rows.append(result)
+            if not sm.get('untraced'):samples_by_expected[expected].append(result)
             print(f'    [{progress_index}/{len(samples)}] {sn}: {result["decision"]}', flush=True)
             continue
         if rec and rec['status'].lower()=='fail':
             result.update(decision='failed',notes='Provider Fail interpreted as plasmid absent')
-            rows.append(result);samples_by_expected[expected].append(result)
+            rows.append(result)
+            if not sm.get('untraced'):samples_by_expected[expected].append(result)
             print(f'    [{progress_index}/{len(samples)}] {sn}: {result["decision"]}', flush=True)
             continue
         f=find_sample_file(fasta_dir,n,sn,'.fasta') or find_sample_file(fasta_dir,n,sn,'.fa')
@@ -823,26 +1021,31 @@ def write_actionable_reports(data_dir, all_eblocks, layouts, chain_map, diagnost
                       per_base_file=str(b.relative_to(data_dir)) if b else '')
         if not f or not b:
             result.update(decision='review',notes='Missing FASTA or per-base file')
-            rows.append(result);samples_by_expected[expected].append(result)
+            rows.append(result)
+            if not sm.get('untraced'):samples_by_expected[expected].append(result)
             print(f'    [{progress_index}/{len(samples)}] {sn}: {result["decision"]}', flush=True)
             continue
         try:
             seq=get_seq(f)
             consensus,positions,percent=get_bases(b)
-            exact=_exact_refs(seq,all_eblocks,aln)
-            if expected not in exact and matching_reference(expected,all_eblocks[expected][1],seq,aln):exact.append(expected)
-            same_chain=[w for w in exact if w in current]
-            other_chain=[w for w in exact if w not in current]
+            # Fast path: the annotated expected sequence is valid. Otherwise
+            # exhaustively search every TCRa and TCRb reference.
+            if matching_reference(expected,all_eblocks[expected][1],seq,aln):
+                exact=[expected]
+            else:
+                exact=_exact_refs(seq,all_eblocks,aln)
+            other_chain=[w for w in exact if (w[0] in 'ABCD') != (expected[0] in 'ABCD')]
             result['exact_reference_wells']='; '.join(exact)
             result['exact_other_chain_wells']='; '.join(other_chain)
-            if same_chain:
-                # Determine purity using one full-length EXACT reference sequence.
-                chosen=expected if expected in same_chain else same_chain[0]
+            if len(exact)==1:
+                # Assign only a uniquely identified accepted insert. A cross-chain
+                # hit is treated exactly as another wrong-well hit.
+                chosen=exact[0]
                 original_reference=all_eblocks[chosen][1]
                 approved=classify_reference_match(chosen,original_reference,seq,aln)
                 matched_reference=approved['sequence']
                 uses_variant=approved['allowed_junction_variant']
-                median,coverage=_consensus_for_reference(aln,matched_reference,consensus,percent)
+                mean,coverage=_consensus_for_reference(aln,matched_reference,consensus,percent)
                 integrity, affected, windows=assess_backbone_integrity(
                     aln,matched_reference,consensus,positions,percent)
                 result.update(plasmid_integrity=integrity,
@@ -856,24 +1059,51 @@ def write_actionable_reports(data_dir, all_eblocks, layouts, chain_map, diagnost
                               best_candidate_identity_pct=100.0,
                               best_candidate_coverage_pct=100.0,
                               best_candidate_mismatches=0,best_candidate_insertions_bp=0,
-                              best_candidate_deletions_bp=0,median_consensus_pct=median,
+                              best_candidate_deletions_bp=0,mean_consensus_pct=mean,
                               per_base_coverage_pct=coverage)
-                if median is None:
+                # Minority-allele signatures of the constructs assigned to
+                # immediately adjacent sequencing wells. Unlike consensus-only
+                # clustering, this tests specific alternate bases.
+                positions_to_check=[]
+                rindex,cindex=divmod(n-1,12)
+                for dr,dc in ((-1,0),(1,0),(0,-1),(0,1)):
+                    rr,cc=rindex+dr,cindex+dc
+                    if 0<=rr<8 and 0<=cc<12:
+                        positions_to_check.append(rr*12+cc+1)
+                allele_profiles=get_alleles(b)
+                result['allele_profile_available']=bool(allele_profiles)
+                signals=[]
+                if allele_profiles:
+                    for adjacent in positions_to_check:
+                        neighbor=by_sample_num.get(adjacent)
+                        if not neighbor or neighbor['idt_well']==chosen:continue
+                        neighbor_ref=all_eblocks[neighbor['idt_well']][1]
+                        if neighbor_ref==matched_reference:continue
+                        evidence=neighbor_minor_allele_evidence(
+                            aln,matched_reference,consensus,allele_profiles,neighbor_ref)
+                        if evidence:
+                            sites,support,median_signal=evidence
+                            seq_well='ABCDEFGH'[(adjacent-1)//12]+str((adjacent-1)%12+1)
+                            signals.append(f'{seq_well} ({neighbor["idt_well"]}): '
+                                           f'{median_signal:.2f}% median at {sites} sites '
+                                           f'({support} supported)')
+                result['neighbor_allele_signals']='; '.join(signals)
+                if mean is None:
                     result.update(decision='review',notes='Exact insert in FASTA, but per-base insert location incomplete')
-                elif median>PURE_MEDIAN_THRESHOLD:
-                    result.update(decision='ready' if expected in same_chain else 'wrong_well_ready',
+                elif mean>PURE_MEAN_THRESHOLD:
+                    result.update(decision='ready' if expected==chosen and not sm.get('untraced') else 'wrong_well_ready',
                                   notes='Full-length accepted insert; synonymous: '+approved['synonymous_changes']+('; allowed TCRb junction G->A' if uses_variant else ''))
-                elif median>USABLE_MEDIAN_THRESHOLD:
-                    result.update(decision='purify' if expected in same_chain else 'wrong_well_purify',
+                elif mean>=USABLE_MEAN_THRESHOLD:
+                    result.update(decision='purify' if expected==chosen and not sm.get('untraced') else 'wrong_well_purify',
                                   notes='Full-length accepted insert; synonymous: '+approved['synonymous_changes']+('; allowed TCRb junction G->A' if uses_variant else ''))
                 else:
                     result.update(decision='inadequate',notes='Exact insert but consensus too mixed')
                 if result['decision'] in ('ready','wrong_well_ready','purify','wrong_well_purify'):
-                    for well in same_chain:
-                        # Identical eBlocks cannot establish a swapped colony.
-                        # Attribute such a sample to its intended well only.
-                        if well == expected or (expected not in same_chain and all_eblocks[well][1] != all_eblocks[expected][1]):
-                            candidate_to_well[well].append(result)
+                    if chosen in current:candidate_to_well[chosen].append(result)
+            elif exact:
+                result.update(decision='needs_review',
+                              notes='Multiple acceptable eBlock matches: '+', '.join(exact)+
+                                    '; cannot assign a unique insert or recommend use')
             else:
                 # Search approximate candidates for review only; never grant a 'good' call.
                 candidates=_rank_kmers(seq,all_eblocks)
@@ -886,7 +1116,7 @@ def write_actionable_reports(data_dir, all_eblocks, layouts, chain_map, diagnost
                 scored.sort(key=lambda t:(t[0],t[1],t[2]),reverse=True)
                 chosen=scored[0]
                 match=chosen[4]
-                median,coverage=_consensus_for_reference(aln,all_eblocks[chosen[3]][1],consensus,percent)
+                mean,coverage=_consensus_for_reference(aln,all_eblocks[chosen[3]][1],consensus,percent)
                 result.update(best_candidate_well=chosen[3],
                               best_candidate_name=all_eblocks[chosen[3]][0],
                               best_candidate_identity_pct=round(match['identity_pct'],4),
@@ -894,120 +1124,333 @@ def write_actionable_reports(data_dir, all_eblocks, layouts, chain_map, diagnost
                               best_candidate_mismatches=match['mismatches'],
                               best_candidate_insertions_bp=match['insertions_bp'],
                               best_candidate_deletions_bp=match['deletions_bp'],
-                              median_consensus_pct=median,per_base_coverage_pct=coverage,
+                              mean_consensus_pct=mean,per_base_coverage_pct=coverage,
                               decision='needs_review' if match['identity_pct']>=DIAGNOSTIC_MIN_IDENTITY
                                        else 'inadequate',
                               notes='Non-exact match; cannot qualify for maxiprep or purification; inspect diagnostic candidates')
                 # keep complete ranked evidence quiet by default
         except Exception as ex:
             result.update(decision='review',notes=f'Analysis error: {type(ex).__name__}: {ex}')
-        rows.append(result);samples_by_expected[expected].append(result)
+        rows.append(result)
+        if not sm.get('untraced'):samples_by_expected[expected].append(result)
         print(f'    [{progress_index}/{len(samples)}] {sn}: {result["decision"]}', flush=True)
-    if diagnostics: output_csv(detaildir/'colony_diagnostics.csv',DETAIL_FIELDS,rows)
-    action_rows=[]
-    for well,(name,ref) in current.items():
-        expected_samples=samples_by_expected.get(well,[])
-        potential=candidate_to_well.get(well,[])
-        # Exclude same-name duplicates from being flagged wrong-well. They cannot
-        # be distinguished by the insert; retain provenance caveat.
-        def rank(r):
-            return (r['decision'] in ('ready','wrong_well_ready'),
-                    r.get('plasmid_integrity')=='intact',
-                    r['original_idt_well']==well,
-                    float(r.get('median_consensus_pct') or 0))
-        potential.sort(key=rank,reverse=True)
-        best=potential[0] if potential else None
-        pure_candidates=[r for r in potential if r['decision'] in ('ready','wrong_well_ready')]
-        purify_candidates=[r for r in potential if r['decision'] in ('purify','wrong_well_purify')]
-        if best:
-            correct_origin=best['original_idt_well']==well
-            is_pure=best['decision'] in ('ready','wrong_well_ready')
-            if is_pure:
-                action='USE' if correct_origin else 'USE - WRONG WELL'
-            else:
-                action='PURIFY' if correct_origin else 'PURIFY - WRONG WELL'
-            reason=best.get('notes','')
-            if best.get('plasmid_integrity')=='follow up':
-                reason+='; BACKBONE FOLLOW UP BEFORE USE: '+best.get('integrity_flagged_windows','')
-            elif best.get('plasmid_integrity')!='intact':
-                reason+='; BACKBONE NOT ASSESSED: inspect per-base data'
-            # Identical reference constructs are not distinguishable by insert sequence.
-            same_seq=[w for w,(nm,s) in all_eblocks.items() if s==ref]
-            if len(same_seq)>1:reason+='; same-sequence references: '+', '.join(same_seq)
-        elif not expected_samples:
-            action='SCREEN MORE COLONIES';reason='NO SEQUENCING SAMPLE: screen saved colonies; if none exist, retransform Gibson assembly'
-        elif any(r['decision']=='review' for r in expected_samples):
-            action='CHECK FILES';reason='Sequencing input or sample mapping missing/inconsistent; correct files or map then rerun'
-        elif any(r['decision']=='needs_review' for r in expected_samples):
-            action='SCREEN MORE COLONIES'
-            reason='No acceptable full-length sequence in this set; screen other colonies from this transformation; if exhausted, retransform Gibson assembly'
-        else:
-            action='RETRANSFORM GIBSON'
-            reason='No acceptable candidate; failed sequencing counts as plasmid absent. Repeat assembly transformation and screen new colonies'
-        action_rows.append(dict(chain=chain,idt_well=well,
-                 assembly_well=next((k for k,v in RELOCATIONS.items() if v==well),well),
-                 insert_name=name,action=action,selected_sample=best['sample_name'] if best else '',
-                 sequencing_well=best['sample_number'] if best else '',
-                 origin_assembly_well=best['original_assembly_well'] if best else '',
-                 median_consensus_pct=best.get('median_consensus_pct','') if best else '',
-                 identity_pct=best.get('best_candidate_identity_pct','') if best else '',
-                 coverage_pct=best.get('best_candidate_coverage_pct','') if best else '',
-                 good_colonies='; '.join(r['sample_name'] for r in pure_candidates),
-                 purify_colonies='; '.join(r['sample_name'] for r in purify_candidates),
-                 other_candidate_samples='; '.join(r['sample_name'] for r in potential[1:]),
-                 synonymous_mismatches=best.get('synonymous_mismatches',0) if best else '',
-                 synonymous_changes=best.get('synonymous_changes','') if best else '',
-                 plasmid_integrity=best.get('plasmid_integrity','not assessed') if best else 'not assessed',
-                 integrity_flagged_windows=best.get('integrity_flagged_windows','') if best else '',
-                 reason=reason))
-    # One compact, filtered CSV per sequencing plate. One row per intended eBlock.
-    from collections import Counter
-    concise=[]
-    for r in action_rows:
-        concise.append({
-            'ACTION':r['action'], 'IDT_WELL':r['idt_well'],
-            'INSERT':r['insert_name'], 'ASSEMBLY_WELL':r['assembly_well'],
-            'PICK_COLONY':r['selected_sample'],
-            'SEQ_SAMPLE_NUMBER':r['sequencing_well'],
-            'ACTUAL_ORIGIN_WELL':r['origin_assembly_well'],
-            'MEDIAN_CONSENSUS_%':r['median_consensus_pct'],
-            'SYNONYMOUS_MUTATIONS':r['synonymous_changes'],
-            'PLASMID_INTEGRITY':r['plasmid_integrity'],
-            'INTEGRITY_FLAGGED_WINDOWS':r['integrity_flagged_windows'],
-            'ALL_GOOD_COLONIES':r['good_colonies'],
-            'ALL_PURIFY_COLONIES':r['purify_colonies'],
-            'WHAT_TO_DO':r['reason'],
-        })
-    fields=list(concise[0]) if concise else ['ACTION','IDT_WELL','INSERT']
-    order=['USE','USE - WRONG WELL','PURIFY','PURIFY - WRONG WELL',
-           'SCREEN MORE COLONIES','RETRANSFORM GIBSON','CHECK FILES']
-    concise.sort(key=lambda r:(order.index(r['ACTION']) if r['ACTION'] in order else 99,r['IDT_WELL']))
-    filename=outdir/f'{chain}_ACTIONS.csv'
-    output_csv(filename,fields,concise)
-    report_path=outdir/f'{chain}_REPORT.html'
-    miniprep_mapping,miniprep_warning=read_miniprep_mapping(Path(__file__).resolve().parent / "layouts",chain,samples)
-    write_html_report(report_path,chain,plate_id,data_dir.name,concise,samples,rows,miniprep_mapping,miniprep_warning)
-    totals=Counter(r['ACTION'] for r in concise)
-    # Remove only the obsolete output files created by previous versions.
-    oldfiles=['colony_results.csv','insert_summary.csv','verified_good_and_pure.csv',
-              'action_required.csv','summary.txt','final_decisions_by_insert.csv',
-              'good_to_use.csv','retransform_to_purify.csv',
-              'retransform_from_gibson.csv','correct_sequence_wrong_well.csv',
-              'screen_more_or_review.csv','FINAL_README.txt',
-              f'{chain}_WET_LAB_ACTIONS.csv', f'{chain}_SUMMARY.txt']
-    for name in oldfiles:
-        (outdir/name).unlink(missing_ok=True)
-    if not diagnostics and detaildir.is_dir():
-        import shutil
-        shutil.rmtree(detaildir)
-    print(f'  Written: {filename}')
-    print(f'  Written: {report_path}')
-    for status in order:
-        if totals[status]: print(f'    {status}: {totals[status]} eBlocks requiring this action')
-    n_purify=sum(bool(r['purify_colonies']) for r in action_rows)
-    n_purify_only=sum(r['action'].startswith('PURIFY') for r in action_rows)
-    print(f'    Note: {n_purify} eBlocks have >=1 purification candidate, '
-          f'but only {n_purify_only} REQUIRE purification because a good clone '
-          'takes precedence where one exists.')
+    plate_qc=assess_plate_patterns(rows,samples,miniprep_mapping)
+    if diagnostics:output_csv(detaildir/'colony_diagnostics.csv',DETAIL_FIELDS,rows)
+    return dict(data_dir=data_dir,plate_id=plate_id,eblocks=all_eblocks,
+                samples=samples,plate_samples=plate_samples or samples,rows=rows,
+                plate_qc=plate_qc,plate_maps=plate_maps or {},
+                miniprep_mapping=miniprep_mapping or {},
+                unknown_findings=unknown_findings or [],
+                diagnostics=diagnostics)
+# ===================== RECOVERY-FIRST REPORT (2026-11) =====================
+REPORT_CATEGORIES=(
+    'Verified pairs',
+    'Verified and stocked (unpaired)',
+    'Verified, not stocked (unpaired)',
+    'Re-grow from patch',
+    'Re-grow from glycerol',
+    'Problematic',
+    'Re-streak for isolation',
+    'Absent',
+)
+REPORT_DESCRIPTIONS=(
+    'Verified pure, paired alpha-beta sequences, but some may be without existing glycerol stocks (still in patch), these need to be regrown from patch and glycerol stocks made.',
+    'Verified pure, unpaired sequences (alpha or beta), with existing glycerol stocks, waiting for their pair to be ready to move forward.',
+    'Verified pure, unpaired sequences (alpha or beta), without existing glycerol stocks (still in patch), need to be regrown from patch and glycerol stocks made.',
+    'Sequence is likely good but needs to be re-grown from patch, glycerol stock made, miniprepped, and sequenced.',
+    'Sequence is likely good but needs to be re-grown from glycerol, miniprepped, and sequenced.',
+    'Needs to be re-sequenced, either a good/pure sequence found in wrong well, or sequencing failed altogether.',
+    'Sequence is impure but contaminant does not match an adjacent miniprep well, so colony is likely actually impure and needs to be re-streaked for isolation and re-picked.',
+    'Either no colonies found for this eBlock, or all colonies of it sequenced incorrectly (too impure or completely wrong), need to re-transform Gibson assembly.',
+)
+REPORT_COLUMNS=('Category','Colony','eBlock','Chain','IDT well','Gibson well',
+                'Mean %','Notes','Subject','A4B7','TCR #','Pair ID',
+                'Seq well','Miniprep well','Patch','Glycerol')
+
+
+def _neighbor_miniprep_evidence(sample,observed_ref,eblocks,mini,per_dir,aligner):
+    """Test read-level minority alleles for ADJACENT MINIPREP sources.
+
+    A neighboring sequence having the same consensus alone does not establish
+    miniprep-stage contamination. We require discriminating alternate-base
+    support using the sequencing provider's A/C/G/T fractions.
+    """
+    name=sample['sample_name']
+    _,origin=source_for_colony(name,mini)
+    if not origin:return None  # miniprep origin unknown: cannot assess adjacency
+    per=find_sample_file(per_dir,sample['sample_number'],name,'.csv')
+    if not per:return None
+    alleles=get_alleles(per)
+    if not alleles:return None
+    fasta=sample.get('fasta_file')
+    # Per-base consensus is loaded from the exact same sequencing sample.
+    observed,_,_=get_bases(per)
+    row,col='ABCDEFGH'.index(origin[0]),int(origin[1:])-1
+    matches=[]
+    for other_name,well in mini.items():
+        rr,cc='ABCDEFGH'.index(well[0]),int(well[1:])-1
+        if abs(rr-row)+abs(cc-col)!=1:continue
+        match=re.fullmatch(r'([A-H](?:[1-9]|1[0-2]))C\d+(?:C\d+)?',other_name)
+        if not match:continue
+        refwell=RELOCATIONS.get(match[1],match[1])
+        if refwell not in eblocks or eblocks[refwell][1]==observed_ref:continue
+        evidence=neighbor_minor_allele_evidence(aligner,observed_ref,observed,alleles,eblocks[refwell][1])
+        if evidence:
+            sites,supported,signal=evidence
+            matches.append(f'{well} ({other_name}, {refwell}): {signal:.1f}% alternate alleles '
+                           f'at {sites} informative sites, {supported} supported')
+    return '; '.join(matches)
+
+
+def _report_row(name,well,chain,category='',sample='',mean='',notes='',locations=None,extra=None):
+    locations=locations or {};extra=extra or {}
+    info=parse_insert_identity(name)
+    result={'Category':category,'Colony':sample,'eBlock':name,'Chain':'alpha' if chain=='TCRa' else 'beta',
+            'IDT well':well,'Gibson well':next((k for k,v in RELOCATIONS.items() if v==well),well),
+            'Mean %':round(float(mean),1) if mean not in ('',None) else '',
+            'Notes':notes,'Subject':info['SUBJECT'],'A4B7':info['A4B7'],
+            'TCR #':info['TCR_NUMBER'],'Pair ID':info['PAIR_ID'],
+            'Seq well':extra.get('sequencing_well',''),
+            'Miniprep well':locations.get('miniprep',''),
+            'Patch':locations.get('patch',''),
+            'Glycerol':locations.get('glycerol','')}
+    return result
+
+
+def _candidate_recovery(bundle,well):
+    all_eblocks=bundle['eblocks'];data=bundle['data_dir'];mini=bundle['miniprep_mapping']
+    patch=bundle['plate_maps']['Patches']
+    glycerol=bundle['plate_maps']['Glycerols']
+    samples={s['sample_number']:s for s in bundle['samples']}
+    rows=bundle['rows'];aln=make_aligner();per_dir=locate_folder(data,'PER_BASE_DATA')
+    valid=[];restreak=[];problem=[];failed=[]
+    for read in rows:
+        expected=read.get('original_idt_well')
+        observed=read.get('best_candidate_well')
+        n=read['sample_number'];sm=samples.get(n)
+        if expected!=well and observed!=well:continue
+        name=read['sample_name'];mean=read.get('mean_consensus_pct')
+        gwell='Yes' if name in glycerol else ''
+        pwell='Yes' if name in patch else ''
+        _,mwell=source_for_colony(name,mini)
+        loc=dict(glycerol=gwell,patch=pwell,miniprep=mwell)
+        provenance=''
+        extra={'sequencing_well':sm['sequencing_well'] if sm else ''}
+        if read.get('decision')=='failed':
+            if expected==well:failed.append((read,loc,extra,'Sequencing failed; submit a new isolate for sequencing.'))
+            continue
+        # Accepted full-length eBlock; incorrect/ambiguous sequences do NOT pass.
+        if observed==well and read.get('decision') in ('ready','wrong_well_ready','purify','wrong_well_purify'):
+            if expected!=well:
+                problem.append((read,loc,extra,f'Pure insert {well} observed in a colony labeled for {expected}; re-sequence with independently confirmed identity.'))
+                continue
+            if mean is not None and mean>PURE_MEAN_THRESHOLD:
+                integrity=read.get('plasmid_integrity','not assessed')
+                qc=bundle['plate_qc']['notes'].get(n,'')
+                whole_shift=any(s['scope']=='whole plate' for s in bundle['plate_qc']['shifts'])
+                if integrity!='intact' or qc or whole_shift:
+                    problem.append((read,loc,extra,
+                        f'Pure sequence requires additional QC before use: backbone {integrity}; {qc or ""}'
+                        +('; possible plate-wide well shift' if whole_shift else '')))
+                    continue
+                if read.get('synonymous_changes'):
+                    provenance+='Silent changes: '+str(read['synonymous_changes'])+'. '
+                if not gwell and not pwell:
+                    problem.append((read,loc,extra,'Pure isolate is not listed in Patches or Glycerols; confirm a recovery source before use.'))
+                else:
+                    valid.append((4 if gwell else 3,read,loc,extra,provenance))
+                continue
+            if mean is not None and RECOVERABLE_MEAN_THRESHOLD<=mean<=PURE_MEAN_THRESHOLD:
+                signal=_neighbor_miniprep_evidence(sm,all_eblocks[well][1],all_eblocks,mini,per_dir,aln) if sm else ''
+                if signal and (gwell or pwell):
+                    valid.append((2 if gwell else 1,read,loc,extra,''))
+                elif signal is None:
+                    problem.append((read,loc,extra,
+                                    'Cannot evaluate adjacent miniprep contamination: miniprep position or per-base allele data unavailable.'))
+                elif not signal:
+                    note='' if (gwell or pwell) else 'No matching patch or glycerol stock listed.'
+                    restreak.append((read,loc,extra,note))
+                else:
+                    problem.append((read,loc,extra,'No corresponding patch or glycerol available.'))
+                continue
+        if expected==well and read.get('decision') in ('wrong_well_ready','ready'):
+            observed_label=observed or 'unresolved'
+            problem.append((read,loc,extra,f'Pure insert belongs to {observed_label}, not expected {well}; re-sequence.'))
+    if valid:
+        priority,read,loc,extra,notes=max(valid,key=lambda item:(item[0],float(item[1].get('mean_consensus_pct') or 0)))
+        category=('verified_stocked' if priority==4 else 'verified_patch' if priority==3 else
+                  'Re-grow from glycerol' if priority==2 else 'Re-grow from patch')
+    elif restreak:
+        read,loc,extra,notes=max(restreak,key=lambda item:float(item[0].get('mean_consensus_pct') or 0))
+        category='Re-streak for isolation'
+    elif problem:
+        read,loc,extra,notes=max(problem,key=lambda item:float(item[0].get('mean_consensus_pct') or 0))
+        category='Problematic'
+    elif failed:
+        read,loc,extra,notes=failed[0]
+        category='Problematic'
+    else:
+        read=None;loc={};extra={};category='Absent'
+        any_samples=any(r.get('original_idt_well')==well for r in rows)
+        notes=('No usable sequence among submitted colonies; retransform Gibson assembly.'
+               if any_samples else 'No colony sequenced for this eBlock; retransform Gibson assembly.')
+    return _report_row(all_eblocks[well][0],well,'TCRa' if well[0] in 'ABCD' else 'TCRb',
+                       category,read['sample_name'] if read else '',
+                       read.get('mean_consensus_pct','') if read else '',notes,loc,extra)
+
+
+def finalize_recovery_reports(bundles,pair_refs):
+    # Analyze each eBlock represented by a chain on each sequencing plate.
+    for bundle in bundles:
+        chains={s['chain'] for s in bundle['samples'] if not s.get('untraced')}
+        wells=[w for w in bundle['eblocks'] if ('TCRa' if w[0] in 'ABCD' else 'TCRb') in chains]
+        bundle['actions']=[_candidate_recovery(bundle,well) for well in wells]
+        for finding in bundle['unknown_findings']:
+            notes=finding.get('identification','unresolved')
+            detail=finding.get('closest_matches') or finding.get('notes') or finding.get('exact_matches') or ''
+            bundle['actions'].append(dict.fromkeys(REPORT_COLUMNS,''))
+            bundle['actions'][-1].update({
+                'Category':'Problematic','Colony':finding.get('sample_name','UNKNOWN'),
+                'eBlock':finding.get('identified_insert') or 'Unknown origin',
+                'Chain':(finding.get('chain') or '?').replace('TCRa','alpha').replace('TCRb','beta'),
+                'IDT well':finding.get('identified_idt_well',''),
+                'Mean %':round(float(finding['mean_consensus_pct']),1) if finding.get('mean_consensus_pct') not in ('',None) else '',
+                'Notes':notes+(': '+detail if detail else '')+'; independently establish colony provenance before use.',
+                'Seq well':finding.get('sequencing_well','')})
+
+    # Best candidate across runs, then establish pairing independent of storage.
+    indexed=defaultdict(list)
+    for bundle in bundles:
+        for row in bundle['actions']:indexed[(row['Pair ID'],row['Chain'])].append(row)
+    def rank(row):
+        order={'verified_stocked':5,'verified_patch':4,'Re-grow from glycerol':3,
+               'Re-grow from patch':2,'Re-streak for isolation':1,'Problematic':0,'Absent':-1}
+        return order.get(row['Category'],-2),float(row['Mean %'] or 0)
+    best={key:max(items,key=rank) for key,items in indexed.items()}
+    ready={pid for pid in pair_refs if
+           best.get((pid,'alpha'),{}).get('Category') in ('verified_stocked','verified_patch')
+           and best.get((pid,'beta'),{}).get('Category') in ('verified_stocked','verified_patch')}
+    for bundle in bundles:
+        for row in bundle['actions']:
+            if row['Category'] in ('verified_stocked','verified_patch'):
+                if row['Pair ID'] in ready:
+                    if row['Category']=='verified_patch':
+                        row['Notes']='not stocked, still only in patch'
+                    row['Category']='Verified pairs'
+                else:
+                    row['Category']=('Verified and stocked (unpaired)' if row['Category']=='verified_stocked'
+                                     else 'Verified, not stocked (unpaired)')
+        bundle['actions'].sort(key=lambda r:(REPORT_CATEGORIES.index(r['Category']),r['eBlock']))
+        out=bundle['data_dir']/'results';out.mkdir(exist_ok=True)
+        output_csv(out/'PLASMID_ACTIONS.csv',REPORT_COLUMNS,bundle['actions'])
+        render_recovery_html(out/'PLASMID_REPORT.html',bundle,ready)
+        counts=Counter(row['Category'] for row in bundle['actions'])
+        print(f'  {bundle["plate_id"]}: '+', '.join(f'{k}: {counts[k]}' for k in REPORT_CATEGORIES if counts[k]),flush=True)
+        print('  Saved PLASMID_ACTIONS.csv and PLASMID_REPORT.html',flush=True)
+
+
+def render_recovery_html(destination,bundle,ready_pairs):
+    from html import escape as esc
+    actions=bundle['actions'];plate_maps=bundle['plate_maps'];samples=bundle['plate_samples']
+    category_for_colony={r['Colony']:r for r in actions if r['Colony']}
+    by_idt={r['IDT well']:r for r in actions}
+    raw_by_num={r['sample_number']:r for r in bundle['rows']}
+    def fmt(s):return esc(str(s if s is not None else ''))
+    def plate(rows,title,subtitle):
+        wells=''
+        for letter in 'ABCDEFGH':
+            for col in range(1,13):
+                pos=f'{letter}{col}'
+                value,cat,tooltip=rows.get(pos,('','', 'Empty well'))
+                group=('verified' if cat.startswith('Verified') else 'regrow' if cat.startswith('Re-grow')
+                       else 'problem' if cat=='Problematic' else 'absent' if cat=='Absent' else 'empty')
+                short=value if len(value)<=15 else value[:13]+'…'
+                wells+=f'<div class="well {group}" title="{fmt(tooltip)}"><small>{pos}</small><b>{fmt(short)}</b></div>'
+        return (f'<section class="panel plate" data-panel="{fmt(title)}" hidden><h2>{fmt(title)}</h2>'
+                f'<p class="sub">{fmt(subtitle)}</p><div class="plate-grid">{wells}</div></section>')
+    seq={}
+    for sample in samples:
+        pos=sample['sequencing_well'];name=sample['sample_name']
+        read=raw_by_num.get(sample['sample_number'],{})
+        category=category_for_colony.get(name,{}).get('Category','')
+        if read.get('decision')=='failed':category='Problematic'
+        elif read.get('decision') in ('inadequate','needs_review'):category='Absent'
+        elif read.get('decision') in ('wrong_well_ready','wrong_well_purify'):category='Problematic'
+        seq[pos]=(name,category,f'{name} | {category or read.get("decision","")} | {read.get("notes","")}')
+    panels=[plate(seq,'Sequencing plate','Physical sequencing positions. Colors reflect selected action or sequencing failure.')]
+    physical={}
+    for pos,name in plate_maps['Miniprep Plate'].items():
+        row=category_for_colony.get(name)
+        if row is None:
+            source=re.match(r'^([A-H](?:[1-9]|1[0-2]))C\d+',name)
+            idt=RELOCATIONS.get(source[1],source[1]) if source else ''
+            row=by_idt.get(idt)
+        cat=row['Category'] if row else ''
+        physical[pos]=(name,cat,f'{name} | {cat or "not selected"}')
+    panels.append(plate(physical,'Miniprep Plate','Physical positions from the supplied XLSX workbook.'))
+    idt={};gibson={}
+    for well,(name,ref) in bundle['eblocks'].items():
+        row=by_idt.get(well)
+        cat=row['Category'] if row else ''
+        idt[well]=(name,cat,f'{name} | {cat or "not on this sequencing plate"}')
+        assemble=next((src for src,dest in RELOCATIONS.items() if dest==well),well)
+        gibson[assemble]=(well,cat,f'{name} | {cat or "not on this sequencing plate"}')
+    panels.extend((plate(idt,'IDT-eBlocks','Original insert/reference positions.'),
+                   plate(gibson,'Gibson assembly','Assembly wells after the defined IDT-to-Gibson remapping.')))
+    grouped=[]
+    for category_number,category in enumerate(REPORT_CATEGORIES,1):
+        included=[r for r in actions if r['Category']==category]
+        if not included:continue
+        lines=''.join('<tr><td>'+fmt(r['Colony'] or '—')+'</td><td><b>'+fmt(r['eBlock'])+'</b>'
+                      '<small>'+fmt(r['Chain'])+'</small></td><td>'+fmt(r['IDT well'])+'</td><td>'+fmt(r['Gibson well'])+
+                      '</td><td>'+fmt(f"{r['Mean %']:.1f}%" if r['Mean %']!='' else '—')+'</td><td>'+fmt(r['Notes'])+
+                      '</td></tr>' for r in included)
+        grouped.append(f'<section class="section"><h2>{category_number}. {fmt(category)} <span class="count">{len(included)}</span></h2>'
+                       f'<p class="category-description">{fmt(REPORT_DESCRIPTIONS[category_number-1])}</p>'
+                       '<div class="table-wrap"><table><thead><tr><th>Colony</th><th>eBlock / chain</th>'
+                       '<th>IDT</th><th>Gibson</th><th>Mean</th><th>Notes</th></tr></thead>'
+                       f'<tbody>{lines}</tbody></table></div></section>')
+    counts=Counter(r['Category'] for r in actions)
+    overview=''.join(f'<div class="stat"><strong>{counts[c]}</strong><span>{i}. {fmt(c)}</span></div>'
+                     for i,c in enumerate(REPORT_CATEGORIES,1))
+    tabs=''.join(f'<button type="button" onclick="switchPlate({i})" class="{"active" if i==0 else ""}">{fmt(title)}</button>'
+                 for i,title in enumerate(('Sequencing plate','Miniprep Plate','IDT-eBlocks','Gibson assembly')))
+    html='''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TCR plasmid action report</title><style>
+    :root{--bg:#f2f5f9;--ink:#14273c;--line:#d9e1ec;--muted:#64768b}*{box-sizing:border-box}
+    body{font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;color:var(--ink);background:var(--bg);margin:0}
+    main{max-width:1320px;padding:24px;margin:auto}h1{font-size:29px;margin:0}h2{font-size:19px;margin:0 0 12px}
+    .sub,.category-description{color:var(--muted);margin:6px 0 18px}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:20px 0}
+    .stat,.section,.panel{background:white;border:1px solid var(--line);border-radius:12px;padding:18px}
+    .stat strong{font-size:28px;display:block}.stat span{color:var(--muted);font-size:12px}
+    .section,.panel{margin:18px 0}.count{font-size:13px;background:#edf2f8;border-radius:20px;padding:3px 10px}
+    .table-wrap{overflow:auto}table{border-collapse:collapse;width:100%}th{text-align:left;color:var(--muted);font-size:12px}
+    th,td{padding:10px;border-top:1px solid var(--line);vertical-align:top}td small{display:block;color:var(--muted)}
+    td:last-child{min-width:250px}.tabs{display:flex;gap:7px;flex-wrap:wrap}.tabs button{padding:9px 11px;background:#e5ebf4;border:1px solid #cdd7e5;border-radius:8px;cursor:pointer}
+    .tabs button.active{background:#1a527d;color:white}.plate-grid{display:grid;grid-template-columns:repeat(12,minmax(76px,1fr));gap:5px;min-width:950px}
+    .plate{overflow-x:auto}.well{min-height:69px;border:1px solid #cbd6e5;border-radius:6px;padding:5px;background:#f8fafc;overflow:hidden}
+    .well small{font-size:10px;color:#54677c;display:block}.well b{font-size:11px;overflow-wrap:anywhere}
+    .well.verified{background:#c9ecd7}.well.regrow{background:#ffecb9}.well.problem{background:#fbd0ca}.well.absent{background:#e0e3e8}
+    .legend{display:flex;flex-wrap:wrap;gap:14px;margin:12px 0}.dot{width:12px;height:12px;border-radius:3px;display:inline-block;margin-right:4px}
+    @media(max-width:750px){main{padding:12px}.stats{grid-template-columns:repeat(2,1fr)}}
+    @media print{.tabs{display:none}.plate{break-before:page}.panel[hidden]{display:block!important}}
+    </style></head><body><main>'''
+    html+=f'<h1>TCR plasmid recovery report</h1><p class="sub">Sequencing run {fmt(bundle["plate_id"])} · One action per intended eBlock. Pure means mean insert consensus &gt;{PURE_MEAN_THRESHOLD:g}%.</p>'
+    html+=f'<section class="stats">{overview}</section>'
+    html+='<section class="section"><h2>Plate gallery</h2><p class="sub">Hover to inspect colony identity and notes. Click a tab to switch physical maps. Patch and glycerol availability is recorded by colony ID, not by well.</p>'
+    html+='<div class="tabs">'+tabs+'</div><div class="legend"><span><i class="dot" style="background:#c9ecd7"></i>Verified</span><span><i class="dot" style="background:#ffecb9"></i>Re-grow</span><span><i class="dot" style="background:#fbd0ca"></i>Problematic</span><span><i class="dot" style="background:#e0e3e8"></i>Absent</span></div></section>'
+    qc=bundle['plate_qc'];whole=[s for s in qc['shifts'] if s['scope']=='whole plate']
+    shift_note=('Possible whole-plate shift: '+', '.join(f'{s["direction"]} ({s["matching"]}/{s["evaluated"]})' for s in whole)
+                if whole else 'No strong whole-plate one-well shift detected.')
+    html+=(f'<section class="section"><h2>Plate-level checks</h2><p>{fmt(shift_note)}</p>'
+           f'<p>{qc["wrong_count"]} unexpected accepted insert identities; '
+           f'{len(qc["miniprep_adjacent_identity"])} match an adjacent miniprep well; '
+           f'{qc["mixed_count"]} low-purity reads, with '
+           f'{len(qc["miniprep_mixed_pairs"])} adjacent low-purity miniprep pairs.</p></section>')
+    html+=''.join(panels)+''.join(grouped)
+    html+='<p class="sub">Mean insert consensus is rounded to 0.1%. Miniprep carryover requires read-level alternate-allele evidence from an immediately adjacent miniprep well. All recovery candidates require independent resequencing. Backbone 500-bp median-consensus QC is retained in the diagnostics.</p>'
+    html+='''</main><script>function switchPlate(index){document.querySelectorAll('[data-panel]').forEach((el,i)=>el.hidden=i!==index);document.querySelectorAll('.tabs button').forEach((el,i)=>el.classList.toggle('active',i===index));}</script></body></html>'''
+    # First plate is visible when the offline HTML opens.
+    html=html.replace('data-panel="Sequencing plate" hidden','data-panel="Sequencing plate"')
+    destination.write_text(html,encoding='utf-8')
 
 if __name__=='__main__':main()
